@@ -1,8 +1,10 @@
 """
-Batch PCB Router using Rust-accelerated A* - Routes multiple nets sequentially.
+Batch PCB Router using Rust-accelerated A* - Routes single-ended nets sequentially.
+
+For differential pair routing, use route_diff.py instead.
 
 Usage:
-    python route.py input.kicad_pcb output.kicad_pcb net1 net2 net3 ...
+    python route.py input.kicad_pcb output.kicad_pcb --nets "Net-(U2A-*)"
 
 Requires the Rust router module. Build it with:
     cd rust_router && cargo build --release
@@ -34,14 +36,14 @@ from kicad_writer import (
 from output_writer import write_routed_output
 
 # Import from refactored modules
-from routing_config import GridRouteConfig, GridCoord, DiffPairNet
+from routing_config import GridRouteConfig, GridCoord
 from routing_utils import pos_key
 from connectivity import (
     get_stub_endpoints, find_stub_free_ends, find_connected_groups,
     is_edge_stub, get_net_endpoints, find_connected_segment_positions
 )
 from net_queries import (
-    find_differential_pairs, get_all_unrouted_net_ids, get_chip_pad_positions,
+    get_all_unrouted_net_ids, get_chip_pad_positions,
     compute_mps_net_ordering, find_pad_nearest_to_position, find_pad_at_position,
     expand_net_patterns, find_single_ended_nets
 )
@@ -50,8 +52,7 @@ from obstacle_map import (
     build_base_obstacle_map, add_net_stubs_as_obstacles, add_net_pads_as_obstacles,
     add_net_vias_as_obstacles, add_same_net_via_clearance,
     build_base_obstacle_map_with_vis, add_net_obstacles_with_vis, get_net_bounds,
-    VisualizationData, add_connector_region_via_blocking, add_diff_pair_own_stubs_as_obstacles,
-    draw_exclusion_zones_debug, add_vias_list_as_obstacles, add_segments_list_as_obstacles
+    VisualizationData, draw_exclusion_zones_debug, add_vias_list_as_obstacles, add_segments_list_as_obstacles
 )
 from obstacle_costs import (
     add_stub_proximity_costs, compute_track_proximity_for_net,
@@ -62,15 +63,12 @@ from obstacle_cache import (
     add_net_obstacles_from_cache, remove_net_obstacles_from_cache, update_net_obstacles_after_routing
 )
 from single_ended_routing import route_net, route_net_with_obstacles, route_net_with_visualization, route_multipoint_taps
-from diff_pair_routing import route_diff_pair_with_obstacles, get_diff_pair_connector_regions
 from blocking_analysis import analyze_frontier_blocking, print_blocking_analysis, filter_rippable_blockers
 from rip_up_reroute import rip_up_net, restore_net
-from polarity_swap import apply_polarity_swap, get_canonical_net_id
-from layer_swap_fallback import try_fallback_layer_swap, add_own_stubs_as_obstacles_for_diff_pair
-from layer_swap_optimization import apply_diff_pair_layer_swaps, apply_single_ended_layer_swaps
+from layer_swap_optimization import apply_single_ended_layer_swaps
 from routing_context import (
-    build_single_ended_obstacles, build_diff_pair_obstacles,
-    record_single_ended_success, record_diff_pair_success,
+    build_single_ended_obstacles,
+    record_single_ended_success,
     restore_ripped_net
 )
 from routing_state import RoutingState, create_routing_state
@@ -79,12 +77,10 @@ from memory_debug import (
     estimate_net_obstacles_cache_mb, estimate_track_proximity_cache_mb,
     estimate_routed_paths_mb, format_obstacle_map_stats
 )
-from diff_pair_loop import route_diff_pairs
 from single_ended_loop import route_single_ended_nets
 from reroute_loop import run_reroute_loop
 from length_matching import (
-    apply_length_matching_to_group, find_nets_matching_patterns, auto_group_ddr4_nets,
-    apply_intra_pair_length_matching
+    apply_length_matching_to_group, find_nets_matching_patterns, auto_group_ddr4_nets
 )
 from phase3_routing import run_phase3_tap_routing
 from net_ordering import order_nets_mps, order_nets_inside_out, separate_nets_by_type
@@ -124,15 +120,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 bga_proximity_cost: float = 0.2,
                 track_proximity_distance: float = 2.0,
                 track_proximity_cost: float = 0.2,
-                diff_pair_patterns: Optional[List[str]] = None,
-                diff_pair_gap: float = 0.101,
-                diff_pair_centerline_setback: float = None,
-                min_turning_radius: float = 0.2,
                 debug_lines: bool = False,
                 verbose: bool = False,
-                fix_polarity: bool = True,
                 max_rip_up_count: int = 3,
-                max_setback_angle: float = 45.0,
                 enable_layer_switch: bool = True,
                 crossing_layer_check: bool = True,
                 can_swap_to_top_layer: bool = False,
@@ -143,19 +133,20 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 routing_clearance_margin: float = 1.0,
                 hole_to_hole_clearance: float = 0.2,
                 board_edge_clearance: float = 0.0,
-                max_turn_angle: float = 180.0,
-                gnd_via_enabled: bool = True,
                 vertical_attraction_radius: float = 1.0,
                 vertical_attraction_cost: float = 0.1,
                 length_match_groups: Optional[List[List[str]]] = None,
                 length_match_tolerance: float = 0.1,
                 meander_amplitude: float = 1.0,
-                diff_chamfer_extra: float = 1.5,
-                diff_pair_intra_match: bool = False,
                 debug_memory: bool = False,
+                mps_reverse_rounds: bool = False,
+                mps_layer_swap: bool = False,
+                mps_segment_intersection: bool = False,
                 vis_callback=None) -> Tuple[int, int, float]:
     """
-    Route multiple nets using the Rust router.
+    Route single-ended nets using the Rust router.
+
+    For differential pair routing, use route_diff.py instead.
 
     Args:
         input_file: Path to input KiCad PCB file
@@ -175,15 +166,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         via_size: Via outer diameter in mm (default: 0.3)
         via_drill: Via drill size in mm (default: 0.2)
         grid_step: Grid resolution in mm (default: 0.1)
-        via_cost: Penalty for placing a via in grid steps (default: 50, doubled for diff pairs)
+        via_cost: Penalty for placing a via in grid steps (default: 50)
         max_iterations: Max A* iterations before giving up (default: 200000)
         heuristic_weight: A* heuristic weight, higher=faster but less optimal (default: 1.9)
         stub_proximity_radius: Radius around stubs to penalize in mm (default: 2.0)
         stub_proximity_cost: Cost penalty near stubs in mm equivalent (default: 0.2)
         bga_proximity_radius: Radius around BGA edges to penalize in mm (default: 7.0)
         bga_proximity_cost: Cost penalty near BGA edges in mm equivalent (default: 0.2)
-        diff_pair_patterns: Glob patterns for nets to route as differential pairs
-        diff_pair_gap: Gap between P and N traces in differential pairs (default: 0.1mm)
         debug_lines: Output debug geometry on User.2/3/8/9 layers
         vis_callback: Optional visualization callback (implements VisualizationCallback protocol)
 
@@ -261,44 +250,24 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         bga_proximity_cost=bga_proximity_cost,
         track_proximity_distance=track_proximity_distance,
         track_proximity_cost=track_proximity_cost,
-        diff_pair_gap=diff_pair_gap,
-        diff_pair_centerline_setback=diff_pair_centerline_setback,
-        min_turning_radius=min_turning_radius,
         debug_lines=debug_lines,
         verbose=verbose,
-        fix_polarity=fix_polarity,
         max_rip_up_count=max_rip_up_count,
-        max_setback_angle=max_setback_angle,
         target_swap_crossing_penalty=crossing_penalty,
         crossing_layer_check=crossing_layer_check,
         routing_clearance_margin=routing_clearance_margin,
         hole_to_hole_clearance=hole_to_hole_clearance,
         board_edge_clearance=board_edge_clearance,
-        max_turn_angle=max_turn_angle,
-        gnd_via_enabled=gnd_via_enabled,
         vertical_attraction_radius=vertical_attraction_radius,
         vertical_attraction_cost=vertical_attraction_cost,
         length_match_groups=length_match_groups,
         length_match_tolerance=length_match_tolerance,
         meander_amplitude=meander_amplitude,
-        diff_chamfer_extra=diff_chamfer_extra,
-        diff_pair_intra_match=diff_pair_intra_match,
         debug_memory=debug_memory,
     )
     if direction_order is not None:
         config_kwargs['direction_order'] = direction_order
     config = GridRouteConfig(**config_kwargs)
-
-    # Find differential pairs if patterns provided
-    diff_pairs: Dict[str, DiffPairNet] = {}
-    diff_pair_net_ids = set()  # Net IDs that are part of differential pairs
-    if diff_pair_patterns:
-        diff_pairs = find_differential_pairs(pcb_data, diff_pair_patterns)
-        if diff_pairs:
-            # Track which net IDs are part of pairs
-            for pair in diff_pairs.values():
-                diff_pair_net_ids.add(pair.p_net_id)
-                diff_pair_net_ids.add(pair.n_net_id)
 
     # Find net IDs - check both pcb.nets and pads_by_net
     net_ids = []
@@ -355,65 +324,18 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Track total number of layer swaps applied
     total_layer_swaps = 0
 
-    # Identify which diff pairs we'll be routing BEFORE ordering
-    # (Layer swaps must happen before MPS ordering since ordering depends on layers)
-    diff_pair_ids_to_route_set = []  # (pair_name, pair) tuples - unordered
-    processed_pair_net_ids_early = set()
-    for net_name, net_id in net_ids:
-        if net_id in diff_pair_net_ids and net_id not in processed_pair_net_ids_early:
-            for pair_name, pair in diff_pairs.items():
-                if pair.p_net_id == net_id or pair.n_net_id == net_id:
-                    diff_pair_ids_to_route_set.append((pair_name, pair))
-                    processed_pair_net_ids_early.add(pair.p_net_id)
-                    processed_pair_net_ids_early.add(pair.n_net_id)
-                    break
-
-    # Apply target swaps for swappable-nets feature
-    # This swaps net IDs at targets BEFORE routing, so routing sees the swapped configuration
-    target_swaps: Dict[str, str] = {}  # pair_name -> swapped_target_pair_name
-    target_swap_info: List[Dict] = []  # Info needed to apply swaps to output file
-    boundary_debug_labels: List[Dict] = []  # Debug labels for boundary positions
-    if swappable_net_patterns and diff_pair_ids_to_route_set:
-        from target_swap import apply_target_swaps, generate_debug_boundary_labels
-        from diff_pair_routing import get_diff_pair_endpoints
-
-        swappable_diff_pairs = find_differential_pairs(pcb_data, swappable_net_patterns)
-        # Only include pairs that are also being routed (not just in diff_pairs, but in the route set)
-        pairs_being_routed = {name for name, pair in diff_pair_ids_to_route_set}
-        swappable_pairs = [(name, pair) for name, pair in swappable_diff_pairs.items()
-                          if name in pairs_being_routed]
-
-        if len(swappable_pairs) >= 2:
-            # Generate debug labels if requested (before swaps, so we see original positions)
-            if debug_lines and mps_unroll:
-                boundary_debug_labels = generate_debug_boundary_labels(
-                    pcb_data, swappable_pairs,
-                    lambda pair: get_diff_pair_endpoints(pcb_data, pair.p_net_id, pair.n_net_id, config)
-                )
-
-            target_swaps, target_swap_info = apply_target_swaps(
-                pcb_data, swappable_pairs, config,
-                lambda pair: get_diff_pair_endpoints(pcb_data, pair.p_net_id, pair.n_net_id, config),
-                use_boundary_ordering=mps_unroll
-            )
-
     # Apply target swaps for single-ended swappable-nets
     single_ended_target_swaps: Dict[str, str] = {}
     single_ended_target_swap_info: List[Dict] = []
+    boundary_debug_labels: List[Dict] = []  # Debug labels for boundary positions
     if swappable_net_patterns:
         from target_swap import apply_single_ended_target_swaps
-
-        # Get diff pair net IDs to exclude
-        diff_pair_net_id_set: Set[int] = set()
-        for pair_name, pair in diff_pairs.items():
-            diff_pair_net_id_set.add(pair.p_net_id)
-            diff_pair_net_id_set.add(pair.n_net_id)
 
         # Find matching single-ended nets
         swappable_se_nets = find_single_ended_nets(
             pcb_data,
             swappable_net_patterns,
-            exclude_net_ids=diff_pair_net_id_set
+            exclude_net_ids=set()
         )
 
         if len(swappable_se_nets) >= 2:
@@ -424,33 +346,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 use_boundary_ordering=mps_unroll
             )
 
-    # Generate boundary debug labels for all diff pairs if not already generated from swappable pairs
-    if debug_lines and mps_unroll and not boundary_debug_labels and diff_pair_ids_to_route_set:
-        from target_swap import generate_debug_boundary_labels
-        from diff_pair_routing import get_diff_pair_endpoints
-        boundary_debug_labels = generate_debug_boundary_labels(
-            pcb_data, list(diff_pair_ids_to_route_set),
-            lambda pair: get_diff_pair_endpoints(pcb_data, pair.p_net_id, pair.n_net_id, config)
-        )
-
-    # Upfront layer swap optimization: analyze all diff pairs and apply beneficial swaps
-    # BEFORE MPS ordering, so ordering sees correct segment layers
+    # Single-ended layer swap optimization (before MPS ordering)
     all_stubs_by_layer = {}
     stub_endpoints_by_layer = {}
-    if enable_layer_switch and diff_pair_ids_to_route_set:
-        total_layer_swaps, all_stubs_by_layer, stub_endpoints_by_layer = apply_diff_pair_layer_swaps(
-            pcb_data, config, diff_pair_ids_to_route_set, diff_pairs,
-            can_swap_to_top_layer, all_segment_modifications, all_swap_vias
-        )
-
-    # Single-ended layer swap optimization (after diff pair swaps, before MPS ordering)
-    single_ended_net_ids = [(name, nid) for name, nid in net_ids if nid not in diff_pair_net_ids]
-
-    if enable_layer_switch and single_ended_net_ids:
+    if enable_layer_switch and net_ids:
         total_layer_swaps += apply_single_ended_layer_swaps(
-            pcb_data, config, single_ended_net_ids,
+            pcb_data, config, net_ids,
             can_swap_to_top_layer, all_segment_modifications, all_swap_vias,
-            verbose=args.verbose
+            verbose=verbose
         )
         # Add stub swap vias to pcb_data so routing and length matching see them as obstacles
         for via in all_swap_vias:
@@ -461,13 +364,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         net_ids, mps_layer_swaps = order_nets_mps(
             pcb_data=pcb_data,
             net_ids=net_ids,
-            diff_pairs=diff_pairs,
+            diff_pairs={},
             mps_unroll=mps_unroll,
             bga_exclusion_zones=bga_exclusion_zones,
-            mps_reverse_rounds=args.mps_reverse_rounds,
+            mps_reverse_rounds=mps_reverse_rounds,
             crossing_layer_check=crossing_layer_check,
-            mps_segment_intersection=args.mps_segment_intersection,
-            mps_layer_swap=args.mps_layer_swap,
+            mps_segment_intersection=mps_segment_intersection,
+            mps_layer_swap=mps_layer_swap,
             enable_layer_switch=enable_layer_switch,
             config=config,
             can_swap_to_top_layer=can_swap_to_top_layer,
@@ -475,7 +378,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             all_swap_vias=all_swap_vias,
             all_stubs_by_layer=all_stubs_by_layer,
             stub_endpoints_by_layer=stub_endpoints_by_layer,
-            verbose=args.verbose
+            verbose=verbose
         )
         total_layer_swaps += mps_layer_swaps
 
@@ -485,12 +388,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     elif ordering_strategy == "original":
         print("\nUsing original net order (no sorting)")
 
-    # Separate single-ended nets from differential pairs
-    diff_pair_ids_to_route, single_ended_nets = separate_nets_by_type(
-        net_ids, diff_pairs, diff_pair_net_ids
-    )
-
-    total_routes = len(single_ended_nets) + len(diff_pair_ids_to_route)
+    # All nets are single-ended in this tool
+    single_ended_nets = net_ids
+    total_routes = len(single_ended_nets)
 
     # Generate stub position labels for single-ended nets (when debug_lines enabled)
     if debug_lines and single_ended_nets:
@@ -517,10 +417,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         print(f"\n--skip-routing: Skipping actual routing of {total_routes} items")
         print("Writing output file with swaps and debug labels only...")
         # Clear the lists so routing loops don't execute
-        diff_pair_ids_to_route = []
         single_ended_nets = []
     else:
-        print(f"\nRouting {total_routes} items ({len(single_ended_nets)} single-ended nets, {len(diff_pair_ids_to_route)} differential pairs)...")
+        print(f"\nRouting {total_routes} single-ended net(s)...")
         print("=" * 60)
 
     # Build base obstacle map once (excludes all nets we're routing)
@@ -547,42 +446,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # We use object identity since segments are mutable and could be duplicated
     original_segment_ids = set(id(s) for s in pcb_data.segments)
 
-    # Build separate base obstacle map with extra clearance for diff pair centerline routing
-    # Extra clearance = spacing from centerline to P/N track center
-    # (The obstacle formulas already include track_width/2, so we only need spacing)
-    diff_pair_extra_clearance = (config.track_width + config.diff_pair_gap) / 2
-    print(f"Building diff pair obstacle map (extra clearance: {diff_pair_extra_clearance:.3f}mm)...")
-    dp_base_start = time.time()
-    diff_pair_base_obstacles = build_base_obstacle_map(pcb_data, config, all_net_ids_to_route, diff_pair_extra_clearance)
-    dp_base_elapsed = time.time() - dp_base_start
-    print(f"Diff pair obstacle map built in {dp_base_elapsed:.2f}s")
-    if debug_memory:
-        mem_after_dp = get_process_memory_mb()
-        print(format_memory_stats("After diff pair obstacle map", mem_after_dp, mem_after_dp - mem_start))
-
-    # Block connector regions for ALL diff pairs upfront
-    # Vias span all layers, so we must block connector regions before any routing starts
-    # to prevent one pair's vias from interfering with another pair's connector segments
-    if diff_pair_ids_to_route:
-        print(f"Blocking connector regions for {len(diff_pair_ids_to_route)} diff pair(s)...")
-        for pair_name, pair in diff_pair_ids_to_route:
-            connector_info = get_diff_pair_connector_regions(pcb_data, pair, config)
-            if connector_info:
-                # Block source connector region
-                add_connector_region_via_blocking(
-                    diff_pair_base_obstacles,
-                    connector_info['src_center'][0], connector_info['src_center'][1],
-                    connector_info['src_dir'][0], connector_info['src_dir'][1],
-                    connector_info['src_setback'], connector_info['spacing_mm'], config
-                )
-                # Block target connector region
-                add_connector_region_via_blocking(
-                    diff_pair_base_obstacles,
-                    connector_info['tgt_center'][0], connector_info['tgt_center'][1],
-                    connector_info['tgt_dir'][0], connector_info['tgt_dir'][1],
-                    connector_info['tgt_setback'], connector_info['spacing_mm'], config
-                )
-
     # Notify visualization callback that routing is starting
     if visualize:
         vis_callback.on_routing_start(total_routes, layers, grid_step)
@@ -601,15 +464,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         exclusion_zone_lines = draw_exclusion_zones_debug(config, all_proximity_points)
         print(f"Will draw {len(config.bga_exclusion_zones)} BGA zones and {len(all_proximity_points)} stub/pad proximity circles on User.5")
 
-    # Find GND net ID for GND via obstacle tracking (if GND vias enabled)
+    # GND net ID not used for single-ended routing
     gnd_net_id = None
-    if config.gnd_via_enabled:
-        for net_id, net in pcb_data.nets.items():
-            if net.name.upper() == 'GND':
-                gnd_net_id = net_id
-                break
-        if gnd_net_id:
-            print(f"GND net ID: {gnd_net_id} (GND vias will be added as obstacles)")
 
     # Pre-compute net obstacles for caching (speeds up per-route setup)
     print("Pre-computing net obstacle cache...")
@@ -641,15 +497,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         config=config,
         all_net_ids_to_route=all_net_ids_to_route,
         base_obstacles=base_obstacles,
-        diff_pair_base_obstacles=diff_pair_base_obstacles,
-        diff_pair_extra_clearance=diff_pair_extra_clearance,
+        diff_pair_base_obstacles=None,
+        diff_pair_extra_clearance=0.0,
         gnd_net_id=gnd_net_id,
         all_unrouted_net_ids=all_unrouted_net_ids,
         total_routes=total_routes,
         enable_layer_switch=enable_layer_switch,
         debug_lines=debug_lines,
-        target_swaps=target_swaps,
-        target_swap_info=target_swap_info,
+        target_swaps={},
+        target_swap_info=[],
         single_ended_target_swaps=single_ended_target_swaps,
         single_ended_target_swap_info=single_ended_target_swap_info,
         all_segment_modifications=all_segment_modifications,
@@ -677,15 +533,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
 
     # Counters (kept as locals, not aliased from state)
     route_index = 0
-
-    # Route differential pairs first (they're more constrained)
-    dp_successful, dp_failed, dp_time, dp_iterations, route_index = route_diff_pairs(
-        state, diff_pair_ids_to_route
-    )
-    successful += dp_successful
-    failed += dp_failed
-    total_time += dp_time
-    total_iterations += dp_iterations
 
     # Route single-ended nets
     se_successful, se_failed, se_time, se_iterations, route_index, user_quit = route_single_ended_nets(
@@ -764,31 +611,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             if result.get('new_vias'):
                                 all_processed_vias.extend(result['new_vias'])
 
-    # Apply intra-pair P/N length matching if configured
-    if config.diff_pair_intra_match:
-        print("\n" + "=" * 60)
-        print("Intra-pair P/N length matching")
-        print("=" * 60)
-
-        # Process each diff pair once (using p_net_id as key to avoid duplicates)
-        processed_pairs = set()
-        for net_id, result in routed_results.items():
-            if not result.get('is_diff_pair'):
-                continue
-            p_net_id = result.get('p_net_id')
-            if p_net_id is None or p_net_id in processed_pairs:
-                continue
-            processed_pairs.add(p_net_id)
-
-            # Get pair name for logging
-            pair_info = diff_pair_by_net_id.get(net_id)
-            pair_name = pair_info[0] if pair_info else f"net_{net_id}"
-
-            print(f"\n{pair_name}:")
-            seg_count_before = len(result.get('new_segments', []))
-            apply_intra_pair_length_matching(result, config, pcb_data)
-            seg_count_after = len(result.get('new_segments', []))
-
     # Sync pcb_data with length-matched segments before Phase 3
     # This ensures tap routes see meanders from other nets as obstacles
     # IMPORTANT: Preserve original stubs (segments from input file) - only replace routed segments
@@ -845,13 +667,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
 
     # Build summary data
     import json
-    routed_diff_pairs = []
-    failed_diff_pairs = []
-    for pair_name, pair in diff_pair_ids_to_route:
-        if pair.p_net_id in routed_results and pair.n_net_id in routed_results:
-            routed_diff_pairs.append(pair_name)
-        else:
-            failed_diff_pairs.append(pair_name)
     routed_single = []
     failed_single = []
     for net_name, net_id in single_ended_nets:
@@ -880,11 +695,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     print("\n" + "=" * 60)
     print("Routing complete")
     print("=" * 60)
-    if diff_pair_ids_to_route:
-        if failed_diff_pairs:
-            print(f"  {RED}Diff pairs:    {len(routed_diff_pairs)}/{len(diff_pair_ids_to_route)} routed ({len(failed_diff_pairs)} FAILED){RESET}")
-        else:
-            print(f"  Diff pairs:    {len(routed_diff_pairs)}/{len(diff_pair_ids_to_route)} routed")
     if single_ended_nets:
         if failed_single:
             print(f"  {RED}Single-ended:  {len(routed_single)}/{len(single_ended_nets)} routed ({len(failed_single)} FAILED){RESET}")
@@ -900,18 +710,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         print(f"  Rip-up success: {len(ripup_success_pairs)} (routes that ripped blockers)")
     if rerouted_pairs:
         print(f"  Rerouted:      {len(rerouted_pairs)} (ripped nets re-routed)")
-    if polarity_swapped_pairs:
-        print(f"  Polarity swaps: {len(polarity_swapped_pairs)}")
-    if target_swaps:
-        # Print unique swaps (each pair shown once)
-        swap_pairs = [(k, v) for k, v in target_swaps.items() if k < v]
+    if single_ended_target_swaps:
+        swap_pairs = [(k, v) for k, v in single_ended_target_swaps.items() if k < v]
         print(f"  Target swaps:  {len(swap_pairs)}")
     print(f"  Total vias:    {total_vias}")
     print(f"  Total time:    {total_time:.2f}s")
     print(f"  Iterations:    {total_iterations:,}")
     summary = {
-        'routed_diff_pairs': routed_diff_pairs,
-        'failed_diff_pairs': failed_diff_pairs,
         'routed_single': routed_single,
         'failed_single': failed_single,
         'multipoint_nets': multipoint_nets,
@@ -921,8 +726,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         'multipoint_edges_failed': tap_edges_failed,
         'ripup_success_pairs': sorted(ripup_success_pairs),
         'rerouted_pairs': sorted(rerouted_pairs),
-        'polarity_swapped_pairs': sorted(polarity_swapped_pairs),
-        'target_swaps': [{'pair1': k, 'pair2': v} for k, v in target_swaps.items() if k < v],
         'single_ended_target_swaps': [{'net1': k, 'net2': v} for k, v in single_ended_target_swaps.items() if k < v],
         'layer_swaps': total_layer_swaps,
         'successful': successful,
@@ -940,7 +743,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         results=results,
         all_segment_modifications=all_segment_modifications,
         all_swap_vias=all_swap_vias,
-        target_swap_info=target_swap_info,
+        target_swap_info=[],
         single_ended_target_swap_info=single_ended_target_swap_info,
         pad_swaps=pad_swaps,
         pcb_data=pcb_data,
@@ -970,7 +773,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Batch PCB Router - Routes multiple nets using Rust-accelerated A*",
+        description="Batch PCB Router - Routes single-ended nets using Rust-accelerated A*. For differential pairs, use route_diff.py.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Wildcard patterns supported:
@@ -981,12 +784,8 @@ Examples:
   python route.py fanout_starting_point.kicad_pcb routed.kicad_pcb "Net-(U2A-DATA_*)"
   python route.py input.kicad_pcb output.kicad_pcb "Net-(U2A-DATA_*)" --ordering mps
 
-Differential pair routing:
-  python route.py input.kicad_pcb output.kicad_pcb "*lvds*" --diff-pairs "*lvds*"
-
-  The --diff-pairs option specifies patterns for nets that should be routed as differential pairs.
-  Nets matching these patterns with _P/_N, P/N, or +/- suffixes will be routed together
-  maintaining constant spacing (controlled by --diff-pair-gap).
+For differential pair routing, use route_diff.py:
+  python route_diff.py input.kicad_pcb output.kicad_pcb --nets "*lvds*"
 """
     )
     parser.add_argument("input_file", help="Input KiCad PCB file")
@@ -1021,7 +820,7 @@ Differential pair routing:
     parser.add_argument("--grid-step", type=float, default=0.1,
                         help="Grid resolution in mm (default: 0.1)")
     parser.add_argument("--via-cost", type=int, default=50,
-                        help="Penalty for placing a via in grid steps (default: 50, doubled for diff pairs)")
+                        help="Penalty for placing a via in grid steps (default: 50)")
     parser.add_argument("--via-proximity-cost", type=int, default=10,
                         help="Via cost multiplier in stub/BGA proximity zones (default: 10, 0=block vias)")
     parser.add_argument("--max-iterations", type=int, default=200000,
@@ -1051,33 +850,21 @@ Differential pair routing:
     parser.add_argument("--track-proximity-cost", type=float, default=0.2,
                         help="Cost penalty near routed tracks in mm equivalent (default: 0.2)")
 
-    # Differential pair routing
-    parser.add_argument("--diff-pairs", "-D", nargs="+",
-                        help="Glob patterns for nets to route as differential pairs (e.g., '*lvds*')")
-    parser.add_argument("--diff-pair-gap", type=float, default=0.101,
-                        help="Gap between P and N traces of differential pairs in mm (default: 0.101)")
-    parser.add_argument("--diff-pair-centerline-setback", type=float, default=None,
-                        help="Distance in front of stubs to start centerline route in mm (default: 2x P-N spacing)")
-    parser.add_argument("--min-turning-radius", type=float, default=0.2,
-                        help="Minimum turning radius for pose-based routing in mm (default: 0.2)")
-    parser.add_argument("--no-fix-polarity", action="store_true",
-                        help="Don't swap target pad net assignments if polarity swap is needed (default: fix polarity)")
+    # Layer swap and target swap options
     parser.add_argument("--no-stub-layer-swap", action="store_true",
                         help="Disable stub layer switching optimization (enabled by default)")
     parser.add_argument("--no-crossing-layer-check", action="store_true",
                         help="Count crossings regardless of layer overlap (by default, only same-layer crossings count)")
-    parser.add_argument("--no-gnd-vias", action="store_true",
-                        help="Disable GND via placement near diff pair signal vias (enabled by default)")
     parser.add_argument("--can-swap-to-top-layer", action="store_true",
                         help="Allow swapping stubs to F.Cu (top layer). Off by default due to via clearance issues.")
     parser.add_argument("--swappable-nets", nargs="+",
-                        help="Glob patterns for diff pair nets that can have targets swapped (e.g., 'rx1_*')")
+                        help="Glob patterns for nets that can have targets swapped (e.g., '*DATA_*')")
     parser.add_argument("--crossing-penalty", type=float, default=1000.0,
                         help="Penalty for crossing assignments in target swap optimization (default: 1000.0)")
     parser.add_argument("--mps-reverse-rounds", action="store_true",
                         help="Reverse MPS round order: route most-conflicting groups first instead of least-conflicting")
     parser.add_argument("--mps-layer-swap", action="store_true",
-                        help="Enable MPS-aware layer swaps to reduce crossing conflicts by moving Round 2+ nets to different layers")
+                        help="Enable MPS-aware layer swaps to reduce crossing conflicts")
     parser.add_argument("--mps-segment-intersection", action="store_true",
                         help="Force MPS to use segment intersection for crossing detection (auto-enabled when no BGA chips)")
 
@@ -1088,24 +875,16 @@ Differential pair routing:
                         help="Acceptable length variance within group in mm (default: 0.1)")
     parser.add_argument("--meander-amplitude", type=float, default=1.0,
                         help="Height of meander perpendicular to trace in mm (default: 1.0)")
-    parser.add_argument("--diff-chamfer-extra", type=float, default=1.5,
-                        help="Chamfer multiplier for diff pair meanders (default: 1.5, >1 avoids P/N crossings)")
-    parser.add_argument("--diff-pair-intra-match", action="store_true",
-                        help="Enable intra-pair P/N length matching (add meanders to shorter track of each diff pair)")
 
     # Rip-up and retry options
     parser.add_argument("--max-ripup", type=int, default=3,
                         help="Maximum blockers to rip up at once during rip-up and retry (default: 3)")
-    parser.add_argument("--max-setback-angle", type=float, default=45.0,
-                        help="Maximum angle (degrees) for setback position search (default: 45.0)")
     parser.add_argument("--routing-clearance-margin", type=float, default=1.0,
                         help="Multiplier on track-via clearance (1.0 = minimum DRC)")
     parser.add_argument("--hole-to-hole-clearance", type=float, default=0.2,
                         help="Minimum clearance between drill holes in mm (default: 0.2)")
     parser.add_argument("--board-edge-clearance", type=float, default=0.0,
                         help="Clearance from board edge in mm (default: 0 = use track clearance)")
-    parser.add_argument("--max-turn-angle", type=float, default=180.0,
-                        help="Max cumulative turn angle (degrees) before reset, to prevent U-turns (default: 180)")
 
     # Vertical alignment attraction options
     parser.add_argument("--vertical-attraction-radius", type=float, default=1.0,
@@ -1222,15 +1001,9 @@ Differential pair routing:
                 bga_proximity_cost=args.bga_proximity_cost,
                 track_proximity_distance=args.track_proximity_distance,
                 track_proximity_cost=args.track_proximity_cost,
-                diff_pair_patterns=args.diff_pairs,
-                diff_pair_gap=args.diff_pair_gap,
-                diff_pair_centerline_setback=args.diff_pair_centerline_setback,
-                min_turning_radius=args.min_turning_radius,
                 debug_lines=args.debug_lines,
                 verbose=args.verbose,
-                fix_polarity=not args.no_fix_polarity,
                 max_rip_up_count=args.max_ripup,
-                max_setback_angle=args.max_setback_angle,
                 enable_layer_switch=not args.no_stub_layer_swap,
                 crossing_layer_check=not args.no_crossing_layer_check,
                 can_swap_to_top_layer=args.can_swap_to_top_layer,
@@ -1240,14 +1013,13 @@ Differential pair routing:
                 routing_clearance_margin=args.routing_clearance_margin,
                 hole_to_hole_clearance=args.hole_to_hole_clearance,
                 board_edge_clearance=args.board_edge_clearance,
-                max_turn_angle=args.max_turn_angle,
-                gnd_via_enabled=not args.no_gnd_vias,
                 vertical_attraction_radius=args.vertical_attraction_radius,
                 vertical_attraction_cost=args.vertical_attraction_cost,
                 length_match_groups=args.length_match_groups,
                 length_match_tolerance=args.length_match_tolerance,
                 meander_amplitude=args.meander_amplitude,
-                diff_chamfer_extra=args.diff_chamfer_extra,
-                diff_pair_intra_match=args.diff_pair_intra_match,
                 debug_memory=args.debug_memory,
+                mps_reverse_rounds=args.mps_reverse_rounds,
+                mps_layer_swap=args.mps_layer_swap,
+                mps_segment_intersection=args.mps_segment_intersection,
                 vis_callback=vis_callback)
