@@ -1,7 +1,7 @@
 # gchen19/KiCadRoutingTools — the `silkroute-0.22.1` line
 
-This branch is **upstream `drandyhaas/KiCadRoutingTools` v0.22.1, unmodified**,
-plus this note. It is what the SilkRoute superproject pins as its
+This branch is **upstream `drandyhaas/KiCadRoutingTools` v0.22.1** plus this note and the five
+SilkRoute tool files below (no engine file modified). It is what the SilkRoute superproject pins as its
 `references/KiCadRoutingTools` submodule (SilkRoute #1775; the previous pin was
 `silkroute-0.22` = v0.22.0, #1450).
 
@@ -12,6 +12,25 @@ parity with v0.22.0 on the ten bench boards, and solar_charger (stripped,
 against it with KRT required. Upstream main (2026-09-28, untagged) was also
 measured and not taken: worse on tps65263 (6/4 -> 7/7). Record:
 `design/router_bench/2026-09-28-1775-krt-repin.md` in SilkRoute.
+
+**What this line carries on top of the tag (SilkRoute #1609, 2026-09-29).** Five
+standalone tool files in `py_tools/`, ported from the old `silkroute` line because
+SilkRoute calls them and upstream never shipped them:
+
+- `stitch_planes.py` and its fine-pitch escape `plane_escape.py`, which back
+  SilkRoute's `stitch_planes` tool (#411 lane 2);
+- `prune_orphan_stubs.py` and the single-net orphan model it gates on,
+  `orphan_model.py` (vendored from the old fork's `check_orphan_stubs.py`,
+  because upstream's own `py_tools/check_orphan_stubs.py` has no
+  `find_net_orphans`); this is #411 lane 5;
+- `qfp_dogbone_fanout.py`, SilkRoute's Freerouting fanout pre-pass.
+
+These are **tools, not engine patches**. No upstream file is modified; each uses
+`import _path` to reach `py_router/`. The only API adaptation is
+`fab_floor_min`'s move from `list_nets` to `fab_tiers`. Known behaviour kept
+as-is: `plane_escape`'s fine-pitch escape via uses the fab fine-via floor
+(0.25/0.15 mm), which a board with a larger declared minimum drill reports as
+`drill_out_of_range` / `annular_width`.
 
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
