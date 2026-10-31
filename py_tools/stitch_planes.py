@@ -25,7 +25,7 @@ import shutil
 import sys
 import _path  # noqa: F401  (#1609 port: the engine modules live in ../py_router)
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from kicad_parser import parse_kicad_pcb
 
@@ -70,7 +70,10 @@ def _summary(net_names, plane_layers, res_tuple) -> Dict:
 def stitch_planes_inplace(pcb_data, *, track_width: float, clearance: float,
                           via_size: float, via_drill: float,
                           hole_to_hole_clearance: float = 0.25,
-                          grid_step: float = 0.1, verbose: bool = False):
+                          grid_step: float = 0.1, verbose: bool = False,
+                          plane_via_size: Optional[float] = None,
+                          plane_via_drill: Optional[float] = None,
+                          board_path: Optional[str] = None):
     """Stitch every existing pour's pads to it, on an in-memory PCBData (GUI path).
 
     Returns (new_vias, new_segments, zone_data, summary).  new_vias/new_segments are
@@ -102,7 +105,9 @@ def stitch_planes_inplace(pcb_data, *, track_width: float, clearance: float,
     e_vias, e_segs, e_sum = escape_planes_inplace(
         pcb_data, track_width=track_width, clearance=clearance,
         via_size=via_size, via_drill=via_drill,
-        hole_to_hole_clearance=hole_to_hole_clearance, verbose=verbose)
+        hole_to_hole_clearance=hole_to_hole_clearance,
+        plane_via_size=plane_via_size, plane_via_drill=plane_via_drill,
+        board_path=board_path, verbose=verbose)
     new_vias = list(new_vias) + e_vias
     new_segments = list(new_segments) + e_segs
     summary['escaped_pads'] = e_sum['escaped_pads']
@@ -113,7 +118,9 @@ def stitch_planes_inplace(pcb_data, *, track_width: float, clearance: float,
 def stitch_planes_to_file(in_path: str, out_path: str, *, track_width: float,
                           clearance: float, via_size: float, via_drill: float,
                           hole_to_hole_clearance: float = 0.25,
-                          grid_step: float = 0.1, verbose: bool = False) -> Dict:
+                          grid_step: float = 0.1, verbose: bool = False,
+                          plane_via_size: Optional[float] = None,
+                          plane_via_drill: Optional[float] = None) -> Dict:
     """Auto-stitch existing pours and write the result. No-op pass-through if no pours.
 
     Used by route.py --stitch-planes and the benchmark.  Returns the summary dict.
@@ -140,9 +147,14 @@ def stitch_planes_to_file(in_path: str, out_path: str, *, track_width: float,
     e_sum = escape_planes_to_file(
         out_path, out_path, track_width=track_width, clearance=clearance,
         via_size=via_size, via_drill=via_drill,
-        hole_to_hole_clearance=hole_to_hole_clearance, verbose=verbose)
+        hole_to_hole_clearance=hole_to_hole_clearance,
+        plane_via_size=plane_via_size, plane_via_drill=plane_via_drill,
+        board_path=in_path, verbose=verbose)
     summary['escaped_pads'] = e_sum['escaped_pads']
     summary['escape_vias'] = e_sum['vias']
+    summary['via_geometry'] = {'via_size': via_size, 'via_drill': via_drill,
+                               'plane_via_size': e_sum.get('plane_via_size'),
+                               'plane_via_drill': e_sum.get('plane_via_drill')}
     return summary
 
 
@@ -154,19 +166,38 @@ def main():
     ap.add_argument("output")
     ap.add_argument("--track-width", type=float, default=0.15)
     ap.add_argument("--clearance", type=float, default=0.15)
-    ap.add_argument("--via-size", type=float, default=0.45)
-    ap.add_argument("--via-drill", type=float, default=0.25)
+    ap.add_argument("--via-size", type=float, default=None,
+                    help="Stitch via diameter (mm). Default 0.45, raised to the "
+                         "board's min via diameter / min drill + 2 x min ring")
+    ap.add_argument("--via-drill", type=float, default=None,
+                    help="Stitch via drill (mm). Default 0.25, raised to the "
+                         "board's min through-hole")
     ap.add_argument("--hole-to-hole-clearance", type=float, default=0.25)
     ap.add_argument("--grid-step", type=float, default=0.1)
+    from plane_escape import add_plane_via_args, board_via_floor, raise_to_board_floor
+    add_plane_via_args(ap)
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+
+    # SilkRoute #1913: an OMITTED stitch via is held to the board's own via
+    # minimums (an explicit --via-size/--via-drill is honoured as asked). The
+    # escape via gets the same treatment inside plane_escape.
+    via_size, via_drill = args.via_size, args.via_drill
+    if via_size is None or via_drill is None:
+        floor = board_via_floor(args.input)
+        dflt_size, dflt_drill = raise_to_board_floor(
+            0.45 if via_size is None else via_size,
+            0.25 if via_drill is None else via_drill, floor)
+        via_size = dflt_size if args.via_size is None else via_size
+        via_drill = dflt_drill if args.via_drill is None else via_drill
 
     t0 = time.time()
     summary = stitch_planes_to_file(
         args.input, args.output, track_width=args.track_width,
-        clearance=args.clearance, via_size=args.via_size, via_drill=args.via_drill,
+        clearance=args.clearance, via_size=via_size, via_drill=via_drill,
         hole_to_hole_clearance=args.hole_to_hole_clearance, grid_step=args.grid_step,
-        verbose=args.verbose)
+        verbose=args.verbose, plane_via_size=args.plane_via_size,
+        plane_via_drill=args.plane_via_drill)
     summary['total_time'] = round(time.time() - t0, 1)
     if summary['pours'] == 0:
         print("stitch_planes: no copper pours on board -> no-op")
