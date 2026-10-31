@@ -298,11 +298,59 @@ def _candidate_via_spots(pad, fp, zones, net_id, via_size, via_drill, clearance,
     return [(vx, vy) for _, vx, vy in spots[:MAX_CANDIDATES * 4]]
 
 
+def board_via_floor(pcb_path) -> Dict[str, float]:
+    """The board's OWN DRC minimums for a through via (SilkRoute #1913), from the
+    sibling .kicad_pro's ``design_settings.rules``: ``drill`` (min through-hole),
+    ``size`` (min via diameter, and min drill + 2 x min annular ring). Keys are
+    absent when the board declares nothing (no project / rule unset)."""
+    if not pcb_path:
+        return {}
+    try:
+        from list_nets import board_constraint, read_design_rules
+        dr = read_design_rules(pcb_path)
+    except Exception:                                      # noqa: BLE001
+        return {}
+    drill = board_constraint(pcb_path, 'min_through_hole_diameter', dr) or 0.0
+    size = board_constraint(pcb_path, 'min_via_diameter', dr) or 0.0
+    ring = board_constraint(pcb_path, 'min_via_annular_width', dr) or 0.0
+    out = {}
+    if drill > 0:
+        out['drill'] = round(drill, 4)
+    if size > 0 or ring > 0:
+        out['size'] = round(max(size, drill + 2.0 * ring), 4)
+    return out
+
+
+def raise_to_board_floor(size: float, drill: float, floor: Dict[str, float]
+                         ) -> Tuple[float, float]:
+    """``(size, drill)`` raised to ``board_via_floor``'s minimums, the ring kept
+    at least as wide as the request's own (a raised drill grows the pad)."""
+    ring = max(0.0, (size - drill) / 2.0)
+    drill = max(drill, floor.get('drill', 0.0))
+    size = max(size, floor.get('size', 0.0), drill + 2.0 * ring)
+    return round(size, 4), round(drill, 4)
+
+
+def plane_via_for_board(copper_layer_count: int, pcb_path=None,
+                        floor: Optional[Dict[str, float]] = None
+                        ) -> Tuple[float, float]:
+    """Default fine-pitch escape ('plane drop') via: the fab fine-via floor for
+    the layer count, raised to the board's own via minimums (SilkRoute #1913 --
+    the bare fab floor, 0.25/0.15, failed DRC on any board declaring a larger
+    min drill / via / ring). The fab floor alone when the board declares none."""
+    from fab_tiers import fab_floor_min  # #1609 port: moved from list_nets
+    fab = fab_floor_min(copper_layer_count)
+    if floor is None:
+        floor = board_via_floor(pcb_path)
+    return raise_to_board_floor(fab['via_diameter'], fab['via_drill'], floor)
+
+
 def escape_planes_inplace(pcb_data, *, track_width: float, clearance: float,
                           via_size: float, via_drill: float,
                           hole_to_hole_clearance: float = 0.25,
                           plane_via_size: Optional[float] = None,
                           plane_via_drill: Optional[float] = None,
+                          board_path: Optional[str] = None,
                           grid_step: float = GRID, verbose: bool = False):
     """Escape stranded fine-pitch plane pads on an in-memory board (GUI path).
 
@@ -333,11 +381,12 @@ def escape_planes_inplace(pcb_data, *, track_width: float, clearance: float,
     if plane_via_size is None or plane_via_drill is None:
         # Upstream (#439-era) split list_nets: fab_floors() is the nominal floor;
         # the deepest reachable fine-pitch escape via now comes from
-        # fab_floor_min() (== the old fab_floors()['fine_via_*']).
-        from fab_tiers import fab_floor_min  # #1609 port: moved from list_nets
-        fab = fab_floor_min(len(routing_layers))
-        plane_via_size = plane_via_size or fab['via_diameter']
-        plane_via_drill = plane_via_drill or fab['via_drill']
+        # fab_floor_min() (== the old fab_floors()['fine_via_*']), raised to the
+        # board's own min via / drill / ring (SilkRoute #1913).
+        dflt_size, dflt_drill = plane_via_for_board(
+            len(routing_layers), board_path or getattr(pcb_data, 'source_path', None) or None)
+        plane_via_size = plane_via_size or dflt_size
+        plane_via_drill = plane_via_drill or dflt_drill
     other_pads = _all_board_pads(pcb_data)
     config = GridRouteConfig(
         track_width=track_width, clearance=clearance, via_size=plane_via_size,
@@ -441,7 +490,8 @@ def escape_planes_inplace(pcb_data, *, track_width: float, clearance: float,
                       f"({len(spots)} clean spot(s), none routable)")
 
     summary = {'escaped_pads': escaped, 'attempted_pads': attempted,
-               'vias': len(new_vias), 'plane_nets': sorted(touched_nets)}
+               'vias': len(new_vias), 'plane_nets': sorted(touched_nets),
+               'plane_via_size': plane_via_size, 'plane_via_drill': plane_via_drill}
     return new_vias, new_segs, summary
 
 
@@ -459,14 +509,20 @@ def _apply_to_pcb(pcb_data, new_vias, new_segs):
 def escape_planes_to_file(in_path: str, out_path: str, *, track_width: float,
                           clearance: float, via_size: float, via_drill: float,
                           hole_to_hole_clearance: float = 0.25,
+                          plane_via_size: Optional[float] = None,
+                          plane_via_drill: Optional[float] = None,
+                          board_path: Optional[str] = None,
                           verbose: bool = False) -> Dict:
     """Escape stranded fine-pitch plane pads and write the result.  No-op
-    pass-through when there is nothing to escape."""
+    pass-through when there is nothing to escape.  The escape via defaults to
+    ``plane_via_for_board`` on ``board_path``'s (else ``in_path``'s) own rules
+    (SilkRoute #1913)."""
     pcb = parse_kicad_pcb(in_path)
     new_vias, new_segs, summary = escape_planes_inplace(
         pcb, track_width=track_width, clearance=clearance, via_size=via_size,
         via_drill=via_drill, hole_to_hole_clearance=hole_to_hole_clearance,
-        verbose=verbose)
+        plane_via_size=plane_via_size, plane_via_drill=plane_via_drill,
+        board_path=board_path or in_path, verbose=verbose)
     if not new_vias and not new_segs:
         if in_path != out_path:
             shutil.copyfile(in_path, out_path)
@@ -475,6 +531,17 @@ def escape_planes_to_file(in_path: str, out_path: str, *, track_width: float,
     from kicad_writer import add_tracks_and_vias_to_pcb
     add_tracks_and_vias_to_pcb(in_path, out_path, new_segs, new_vias)
     return summary
+
+
+def add_plane_via_args(ap) -> None:
+    """``--plane-via-size`` / ``--plane-via-drill``: the fine-pitch escape via."""
+    ap.add_argument("--plane-via-size", type=float, default=None,
+                    help="Fine-pitch escape via diameter (mm). Default: the fab "
+                         "fine-via floor raised to the board's min via diameter "
+                         "and min drill + 2 x min annular ring")
+    ap.add_argument("--plane-via-drill", type=float, default=None,
+                    help="Fine-pitch escape via drill (mm). Default: the fab "
+                         "fine-via drill raised to the board's min through-hole")
 
 
 def main():
@@ -489,6 +556,7 @@ def main():
     ap.add_argument("--via-size", type=float, default=0.45)
     ap.add_argument("--via-drill", type=float, default=0.25)
     ap.add_argument("--hole-to-hole-clearance", type=float, default=0.25)
+    add_plane_via_args(ap)
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -496,7 +564,9 @@ def main():
     summary = escape_planes_to_file(
         args.input, args.output, track_width=args.track_width,
         clearance=args.clearance, via_size=args.via_size, via_drill=args.via_drill,
-        hole_to_hole_clearance=args.hole_to_hole_clearance, verbose=args.verbose)
+        hole_to_hole_clearance=args.hole_to_hole_clearance,
+        plane_via_size=args.plane_via_size, plane_via_drill=args.plane_via_drill,
+        verbose=args.verbose)
     summary['total_time'] = round(time.time() - t0, 1)
     if summary['attempted_pads'] == 0:
         print("plane_escape: no stranded fine-pitch plane pads -> no-op")

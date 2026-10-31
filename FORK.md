@@ -27,10 +27,19 @@ SilkRoute calls them and upstream never shipped them:
 
 These are **tools, not engine patches**. No upstream file is modified; each uses
 `import _path` to reach `py_router/`. The only API adaptation is
-`fab_floor_min`'s move from `list_nets` to `fab_tiers`. Known behaviour kept
-as-is: `plane_escape`'s fine-pitch escape via uses the fab fine-via floor
-(0.25/0.15 mm), which a board with a larger declared minimum drill reports as
-`drill_out_of_range` / `annular_width`.
+`fab_floor_min`'s move from `list_nets` to `fab_tiers`.
+
+**Board via rules (SilkRoute #1913).** `plane_escape`'s fine-pitch escape via
+used to be the bare fab fine-via floor (0.25/0.15 mm) and `stitch_planes`'
+stitch via a fixed 0.45/0.25, so a board declaring a larger minimum drill, via
+or annular ring got `via_diameter` / `drill_out_of_range` / `annular_width`
+from every via the stitch laid. Both are now raised to the board's own
+`rules.min_via_diameter`, `min_through_hole_diameter` and
+`min_via_annular_width` (sibling `.kicad_pro`) when not given explicitly;
+`--plane-via-size` / `--plane-via-drill` set the escape via outright, and
+`STITCH_SUMMARY.via_geometry` reports what was used. A board that declares
+nothing above the floor lays the same copper as before (checked uuid-blind
+on `sonde_u` and `lvds_converter_dualclk_gnd` with no project).
 
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
