@@ -41,6 +41,13 @@ from every via the stitch laid. Both are now raised to the board's own
 nothing above the floor lays the same copper as before (checked uuid-blind
 on `sonde_u` and `lvds_converter_dualclk_gnd` with no project).
 
+**Strict escape placement (SilkRoute #2313).** `plane_escape` validated each
+candidate via and stub with `check_drc`'s primitives at their default 5 %
+grading slack (0.01 mm at a 0.2 mm rule), so it could lay copper KiCad's exact
+DRC rejects: on `kit-dev-coldfire-xilinx_5213` a 0.6 mm escape via sat 0.1948 mm
+from a QFP pad. Placement now calls the same primitives at zero tolerance
+(`PLACE_MARGIN`); grading is unchanged. Tool file only, no engine change.
+
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
 `bench/`) stays as history. Its capabilities were either shipped upstream in

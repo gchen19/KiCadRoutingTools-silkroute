@@ -29,9 +29,9 @@ the via obstacle map does NOT rasterise foreign pour fills, and -- symmetrically
 via inside a foreign pour outline is not a DRC error in this grader; the real
 board carves an anti-pad at fill time).  So the only DRC the escape must satisfy
 is via/stub clearance to other-net PADS / SEGMENTS / VIAS plus hole-to-hole.  We
-validate every candidate with `check_drc`'s OWN primitive functions, so an
-accepted placement is, by construction, exactly what the grader accepts -- "0 new
-DRC" is guaranteed by parity, not by a re-derived threshold.
+validate every candidate with `check_drc`'s OWN primitive functions, called at
+ZERO tolerance (PLACE_MARGIN, SilkRoute #2313), so an accepted placement is one the
+grader accepts with its 5 % slack to spare -- and one KiCad's exact DRC accepts.
 
 Two entry points, mirroring stitch_planes / negotiated_route:
   - `escape_planes_to_file(in, out, ...)`  -- file-based; route.py --stitch-planes + bench.
@@ -60,6 +60,13 @@ SEARCH_MIN = 0.5          # ...and at least this far (clear the pad's own copper
 OUTWARD_DOT = -1.0        # via-spot direction filter (-1 = any direction)
 MAX_CANDIDATES = 16       # try at most this many clean via spots (nearest first)
 NEIGHBOR_RADIUS = 3.0     # only DRC-check board features within this of a candidate
+# SilkRoute #2313: PLACEMENT is strict. check_drc's primitives default to a 5 %
+# GRADING tolerance (clearance_margin=0.05 -> 0.01 mm at a 0.2 mm rule), which is
+# right for scoring a finished board but wrong for deciding where copper may go:
+# KiCad's DRC has no such slack. Accepting at the grader's tolerance put a 0.6 mm
+# escape via 0.1948 mm from a QFP pad on kit-dev-coldfire (rule 0.2) -- clean to
+# check_drc, a clearance error to KiCad. 0 here is floored at FP_EPS_MM.
+PLACE_MARGIN = 0.0
 # Insight (kit_n3): fine-pitch QFP pads strand because the THROUGH-via passes
 # through a congested signal layer (B.Cu) right at the pad, while the pad's own
 # layer (F.Cu) is open.  So the escape drops the via a short way OUT, where every
@@ -144,7 +151,7 @@ def _via_clean(cand: Via, clearance: float, h2h: float, routing_layers,
                other_pads, all_vias, all_segments) -> bool:
     """True iff `cand` (a candidate stitch via) introduces no check_drc violation.
 
-    Uses check_drc's own primitives so acceptance == grader acceptance:
+    Uses check_drc's own primitives at zero tolerance (PLACE_MARGIN, #2313):
     pad-via / via-segment copper for DIFFERENT nets, via-via copper for ALL nets
     (same-net overlap is the 'via-via-same-net' violation), hole-to-hole for all
     via drills and TH-pad drills.
@@ -154,20 +161,24 @@ def _via_clean(cand: Via, clearance: float, h2h: float, routing_layers,
         if abs(pad.global_x - vx) > NEIGHBOR_RADIUS or abs(pad.global_y - vy) > NEIGHBOR_RADIUS:
             continue
         if pad.net_id != cand.net_id:
-            viol, _ = drc.check_pad_via_overlap(pad, cand, clearance, routing_layers)
+            viol, _ = drc.check_pad_via_overlap(pad, cand, clearance, routing_layers,
+                                                 clearance_margin=PLACE_MARGIN)
             if viol:
                 return False
         if pad.drill and pad.drill > 0:
-            viol, _ = drc.check_pad_drill_via_overlap(pad, cand, h2h)
+            viol, _ = drc.check_pad_drill_via_overlap(pad, cand, h2h,
+                                                       clearance_margin=PLACE_MARGIN)
             if viol:
                 return False
     for v in all_vias:
         if abs(v.x - vx) > NEIGHBOR_RADIUS or abs(v.y - vy) > NEIGHBOR_RADIUS:
             continue
-        viol, _ = drc.check_via_via_overlap(v, cand, clearance)
+        viol, _ = drc.check_via_via_overlap(v, cand, clearance,
+                                           clearance_margin=PLACE_MARGIN)
         if viol:
             return False
-        viol, _ = drc.check_via_drill_overlap(v, cand, h2h)
+        viol, _ = drc.check_via_drill_overlap(v, cand, h2h,
+                                             clearance_margin=PLACE_MARGIN)
         if viol:
             return False
     for seg in all_segments:
@@ -181,7 +192,8 @@ def _via_clean(cand: Via, clearance: float, h2h: float, routing_layers,
                 vy < min(seg.start_y, seg.end_y) - NEIGHBOR_RADIUS or
                 vy > max(seg.start_y, seg.end_y) + NEIGHBOR_RADIUS):
             continue
-        viol, _ = drc.check_via_segment_overlap(cand, seg, clearance)
+        viol, _ = drc.check_via_segment_overlap(cand, seg, clearance,
+                                               clearance_margin=PLACE_MARGIN)
         if viol:
             return False
     return True
@@ -201,7 +213,8 @@ def _stub_clean(stub: Segment, clearance: float, routing_layers,
             continue
         if not (bx0 <= pad.global_x <= bx1 and by0 <= pad.global_y <= by1):
             continue
-        viol, _, _ = drc.check_pad_segment_overlap(pad, stub, clearance, routing_layers)
+        viol, _, _ = drc.check_pad_segment_overlap(
+            pad, stub, clearance, routing_layers, clearance_margin=PLACE_MARGIN)
         if viol:
             return False
     for v in all_vias:
@@ -209,7 +222,8 @@ def _stub_clean(stub: Segment, clearance: float, routing_layers,
             continue
         if not (bx0 <= v.x <= bx1 and by0 <= v.y <= by1):
             continue
-        viol, _ = drc.check_via_segment_overlap(v, stub, clearance)
+        viol, _ = drc.check_via_segment_overlap(v, stub, clearance,
+                                               clearance_margin=PLACE_MARGIN)
         if viol:
             return False
     for seg in all_segments:
@@ -218,7 +232,8 @@ def _stub_clean(stub: Segment, clearance: float, routing_layers,
         if (max(seg.start_x, seg.end_x) < bx0 or min(seg.start_x, seg.end_x) > bx1 or
                 max(seg.start_y, seg.end_y) < by0 or min(seg.start_y, seg.end_y) > by1):
             continue
-        viol = drc.check_segment_overlap(seg, stub, clearance)[0]
+        viol = drc.check_segment_overlap(seg, stub, clearance,
+                                         clearance_margin=PLACE_MARGIN)[0]
         if viol:
             return False
         crossed, _ = drc.segments_cross(seg, stub)
