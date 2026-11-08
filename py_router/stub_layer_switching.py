@@ -1082,6 +1082,9 @@ def validate_swap(stub_p: StubInfo, stub_n: StubInfo, dest_layer: str,
     Returns:
         (is_valid, error_message)
     """
+    if layer_is_forbidden(config, dest_layer):    # SilkRoute #2478
+        return False, f"{dest_layer} is a FORBIDDEN layer (cost -1)"
+
     # #581: an active (> 0) same-net pad via clearance forbids pad-centre vias.
     if getattr(config, 'same_net_pad_clearance', -1.0) > 0:
         for stub in (stub_p, stub_n):
@@ -1387,6 +1390,17 @@ def validate_single_setback_clear(stub: StubInfo, dest_layer: str,
     return False, f"all setback angles blocked on {dest_layer}"
 
 
+def layer_is_forbidden(config: GridRouteConfig, layer: str) -> bool:
+    """Whether ``layer`` has a negative (FORBIDDEN) cost in ``config``:
+    an obstacle that through-vias may span, but no routed copper."""
+    layers = list(getattr(config, 'layers', None) or [])
+    costs = list(getattr(config, 'layer_costs', None) or [])
+    if layer not in layers:
+        return False
+    i = layers.index(layer)
+    return i < len(costs) and costs[i] < 0
+
+
 def validate_single_swap(stub: StubInfo, dest_layer: str,
                           all_stubs_by_layer: Dict[str, List[Tuple[str, List[Segment]]]],
                           pcb_data: PCBData, config: GridRouteConfig,
@@ -1411,6 +1425,13 @@ def validate_single_swap(stub: StubInfo, dest_layer: str,
     Returns:
         (is_valid, error_message)
     """
+    # SilkRoute #2478: a FORBIDDEN layer (--layer-costs -1) carries no routed
+    # copper, and a relayered stub is routed copper. Every swap path (solo,
+    # pair, multi-point collapse / per-cluster, plan swaps) funnels through
+    # here, so this is where the documented -1 semantics hold for swaps.
+    if layer_is_forbidden(config, dest_layer):
+        return False, f"{dest_layer} is a FORBIDDEN layer (cost -1)"
+
     # #581: an active (> 0) same-net pad via clearance forbids the pad-centre
     # via this switch would drill -- decline the swap instead.
     if (getattr(config, 'same_net_pad_clearance', -1.0) > 0

@@ -21,7 +21,7 @@ from stub_layer_switching import (
     collect_stubs_by_layer,
     collect_stub_endpoints_by_layer, validate_swap, validate_single_swap,
     collect_single_ended_stubs_by_layer, revert_stub_layer_switch,
-    needs_pad_via_for_switch, connected_stub_segments_on_layer,
+    needs_pad_via_for_switch, connected_stub_segments_on_layer, layer_is_forbidden,
     STUB_OVERLAP_Y_TOLERANCE, STUB_POSITION_TOLERANCE
 )
 from diff_pair_routing import get_diff_pair_endpoints
@@ -1772,6 +1772,8 @@ def _collapse_multipoint_net_to_common_layer(
             return 0
         if L == 'F.Cu' and not can_swap_to_top_layer:
             continue
+        if layer_is_forbidden(config, L):    # SilkRoute #2478
+            continue
         new_via_count = sum(1 for s in to_move if needs_pad_via_for_switch(s))
         candidates.append((new_via_count, len(to_move), config.layers.index(L), L, to_move))
     candidates.sort(key=lambda c: (c[0], c[1], c[2]))
@@ -1861,6 +1863,10 @@ def _assign_multipoint_net_per_cluster(
             return 'free'
         if entry['stub'] is not None:
             if L == 'F.Cu' and not can_swap_to_top_layer:
+                return None
+            # SilkRoute #2478: no stub moves ONTO a FORBIDDEN layer (the
+            # cover would pick it and validate_single_swap then refuses it).
+            if layer_is_forbidden(config, L):
                 return None
             return 'move'
         return None
