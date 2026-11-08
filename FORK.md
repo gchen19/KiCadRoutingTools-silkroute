@@ -1,7 +1,7 @@
 # gchen19/KiCadRoutingTools — the `silkroute-0.22.1` line
 
-This branch is **upstream `drandyhaas/KiCadRoutingTools` v0.22.1** plus this note and the five
-SilkRoute tool files below (no engine file modified). It is what the SilkRoute superproject pins as its
+This branch is **upstream `drandyhaas/KiCadRoutingTools` v0.22.1** plus this note, the five
+SilkRoute tool files below, and one engine fix (#2478, below). It is what the SilkRoute superproject pins as its
 `references/KiCadRoutingTools` submodule (SilkRoute #1775; the previous pin was
 `silkroute-0.22` = v0.22.0, #1450).
 
@@ -47,6 +47,18 @@ grading slack (0.01 mm at a 0.2 mm rule), so it could lay copper KiCad's exact
 DRC rejects: on `kit-dev-coldfire-xilinx_5213` a 0.6 mm escape via sat 0.1948 mm
 from a QFP pad. Placement now calls the same primitives at zero tolerance
 (`PLACE_MARGIN`); grading is unchanged. Tool file only, no engine change.
+
+**No stub swap onto a FORBIDDEN layer (SilkRoute #2478).** The one engine
+change on this line. `--layer-costs -1` documents a layer as an obstacle that
+carries no routed copper, but the stub layer swaps never read it: on
+`solar_charger` (In1.Cu / In2.Cu forbidden) the multi-point per-cluster
+assignment moved Freerouting's VBUS stub from In2.Cu onto the In1.Cu GND plane
+(3 tracks, 42 mm). `validate_single_swap` / `validate_swap` -- which every swap
+path funnels through -- now refuse a forbidden destination, and the per-cluster
+cover and common-layer collapse stop offering one
+(`stub_layer_switching.layer_is_forbidden`,
+`tests/test_2478_no_swap_onto_forbidden_layer.py`). A run with no negative
+layer cost is unchanged.
 
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
