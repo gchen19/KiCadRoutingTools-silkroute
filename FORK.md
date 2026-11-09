@@ -1,7 +1,7 @@
 # gchen19/KiCadRoutingTools — the `silkroute-0.22.1` line
 
 This branch is **upstream `drandyhaas/KiCadRoutingTools` v0.22.1** plus this note, the five
-SilkRoute tool files below, and one engine fix (#2478, below). It is what the SilkRoute superproject pins as its
+SilkRoute tool files below, and two engine fixes (#2478, #2511, below). It is what the SilkRoute superproject pins as its
 `references/KiCadRoutingTools` submodule (SilkRoute #1775; the previous pin was
 `silkroute-0.22` = v0.22.0, #1450).
 
@@ -59,6 +59,20 @@ cover and common-layer collapse stop offering one
 (`stub_layer_switching.layer_is_forbidden`,
 `tests/test_2478_no_swap_onto_forbidden_layer.py`). A run with no negative
 layer cost is unchanged.
+
+**Plane repair honours FORBIDDEN layers too (SilkRoute #2511).** The second
+engine change. `repair_planes` (the in-run plane finalize, #562) forwarded
+`--layer-costs` (#658) but built its routing config with `GridRouteConfig`'s
+2-layer default layer list, and `get_layer_costs()` is sized by
+`config.layers`: on a 4-layer board it emitted 2 entries, so In1.Cu read
+index 1 (forbidden by luck) and In2.Cu fell off the end into the Rust
+router's 1.0x default. On `solar_charger` the region join for
+TPS61235P_SW's split F.Cu pour went through In2.Cu (7 tracks), and VBUS /
+GND / +VSYS repair copper landed there too. The config now carries the
+engine's `routing_layers`
+(`tests/test_2511_plane_repair_honours_forbidden_layers.py`). On 4+ layer
+boards this also makes positive per-layer costs line up and lets `*.Cu`
+pads expand onto every routed layer in the repair's obstacle maps.
 
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
