@@ -1006,6 +1006,16 @@ def repair_planes(
     # off-layer via guard in build_base_obstacle_map/obstacle_cache covers
     # the explicit-subset case for via placement.
     print(f"Routing layers: {', '.join(routing_layers)}")
+    # SilkRoute #2511: the repair config must carry the SAME layer list the
+    # engine routes on. It was built with GridRouteConfig's 2-layer DEFAULT
+    # (['F.Cu', 'B.Cu']) while `layer_costs` (#658) is indexed by
+    # routing_layers, so `get_layer_costs()` emitted only 2 entries for a
+    # 4-layer map: In1.Cu read index 1 (forbidden by luck) and In2.Cu fell
+    # off the end into the Rust router's "no entry = 1.0x" default. A region
+    # join / tap strap therefore routed freely on an In2.Cu plane that
+    # `--layer-costs 1.0 -1 -1 1.0` forbids (solar_charger TPS61235P_SW: an
+    # F.Cu pour's two islands strapped through In2.Cu, 7 tracks).
+    config.layers = list(routing_layers)
 
     # Issue #293 guard: snapshot every multi-pad SIGNAL net's connectivity so a
     # regression this repair pass causes (rip cascades, tap side effects) is
