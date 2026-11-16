@@ -48,7 +48,7 @@ DRC rejects: on `kit-dev-coldfire-xilinx_5213` a 0.6 mm escape via sat 0.1948 mm
 from a QFP pad. Placement now calls the same primitives at zero tolerance
 (`PLACE_MARGIN`); grading is unchanged. Tool file only, no engine change.
 
-**No stub swap onto a FORBIDDEN layer (SilkRoute #2478).** The one engine
+**No stub swap onto a FORBIDDEN layer (SilkRoute #2478).** The first engine
 change on this line. `--layer-costs -1` documents a layer as an obstacle that
 carries no routed copper, but the stub layer swaps never read it: on
 `solar_charger` (In1.Cu / In2.Cu forbidden) the multi-point per-cluster
@@ -60,8 +60,27 @@ cover and common-layer collapse stop offering one
 `tests/test_2478_no_swap_onto_forbidden_layer.py`). A run with no negative
 layer cost is unchanged.
 
-**Plane repair honours FORBIDDEN layers too (SilkRoute #2511).** The second
-engine change. `repair_planes` (the in-run plane finalize, #562) forwarded
+**A stop file read after the main pass (SilkRoute #2566).** The second
+engine change on this line. `KICAD_STOP_FILE` (checkpoint abort: skip the
+remaining passes, write the board as it stands) was polled only between nets
+of the single-ended loop, and the board is written only at the end of a run.
+On a TFBGA-216 board (64 nets) the main pass had routed 56 nets when a 900 s
+budget ran out inside the multi-point taps; the only option left was a kill,
+and the kill threw the copper away. `route.batch_route` now checks the file at
+every later phase boundary (`late_checkpoint_stop`: reroute loop, Phase 3,
+#134 recovery, rescue, terminal escalation, cleanup), and hands a stop-aware
+`cancel_check` (`stop_aware_cancel`) to Phase 3, the casualty reconcile, the
+rescue and the terminal escalation, which already honour a cancel at net
+boundaries without dropping landed copper. Phase 3 also skips a net's
+optional retry ladders (rip-up, tap relocation, stub switch, seam re-ask) once
+the stop is seen. A late stop still runs the casualty reconcile (restore-only
+under the cancel); the single-ended stop keeps its old semantics. With no
+`KICAD_STOP_FILE` set nothing changes
+(`tests/test_2566_late_checkpoint_stop.py`).
+
+**Plane repair honours FORBIDDEN layers too (SilkRoute #2511).** The third
+engine change, on top of #2566's. `repair_planes` (the in-run plane
+finalize, #562) forwarded
 `--layer-costs` (#658) but built its routing config with `GridRouteConfig`'s
 2-layer default layer list, and `get_layer_costs()` is sized by
 `config.layers`: on a 4-layer board it emitted 2 entries, so In1.Cu read

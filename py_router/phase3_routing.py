@@ -667,6 +667,16 @@ def run_phase3_tap_routing(
             global_offset=global_tap_offset, global_total=total_tap_edges, global_failed=global_tap_failed
         )
 
+        # SilkRoute #2566: once a stop is requested (KICAD_STOP_FILE via
+        # cancel_check) this net keeps the taps it just routed but skips its
+        # optional retry ladders (rip-up, tap relocation, stub switch, seam
+        # re-ask) -- each can cost tens of seconds on a BGA net, and the run
+        # is about to write. Copper already ripped is still re-routed below.
+        _stop_now = bool(cancel_check and cancel_check())
+        if _stop_now:
+            print(f"  (stop requested: keeping {net_name}'s taps as routed, "
+                  f"skipping its retry ladders)")
+
         if completed_result:
             # Update global progress counters
             net_edges_attempted = completed_result.get('tap_edges_routed', 0) + completed_result.get('tap_edges_failed', 0) - 1  # -1 for Phase 1 edge
@@ -675,7 +685,8 @@ def run_phase3_tap_routing(
 
             # Check for failed edges and attempt rip-up if no length matching
             failed_edge_blocking = completed_result.get('failed_edge_blocking', {})
-            if failed_edge_blocking and not length_matching_active and config.max_rip_up_count > 0:
+            if (failed_edge_blocking and not length_matching_active
+                    and config.max_rip_up_count > 0 and not _stop_now):
                 # Try rip-up for failed tap routes
                 retry_result = try_phase3_ripup(
                     net_id, completed_result, failed_edge_blocking, lm_segments, lm_vias,
@@ -694,7 +705,7 @@ def run_phase3_tap_routing(
             # stub layer switch, for pads still failed after the rip ladder
             # (the walls are usually pre-existing and unrippable).
             if completed_result.get('failed_pads_info') \
-                    and not length_matching_active:
+                    and not length_matching_active and not _stop_now:
                 _tr = _phase3_tap_relocation_retry(
                     net_id, completed_result, pcb_data, config, state,
                     all_unrouted_net_ids, routed_net_ids,
@@ -702,7 +713,7 @@ def run_phase3_tap_routing(
                     global_tap_offset, total_tap_edges, global_tap_failed)
                 if _tr is not None:
                     completed_result = _tr
-            if completed_result.get('failed_pads_info'):
+            if completed_result.get('failed_pads_info') and not _stop_now:
                 _sw = _phase3_stub_switch_retry(
                     net_id, completed_result, pcb_data, config, state,
                     obstacles, global_tap_offset, total_tap_edges,
@@ -781,7 +792,7 @@ def run_phase3_tap_routing(
         _net_nm = (pcb_data.nets[net_id].name
                    if net_id in pcb_data.nets else None)
         _prot = cached_protection_map(pcb_data)
-        if net_id in _seam_done:
+        if net_id in _seam_done or _stop_now:
             pass
         elif (_net_nm and _net_nm in _prot
                 and (_prot[_net_nm] == 'locked'
