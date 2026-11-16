@@ -205,6 +205,42 @@ def compute_stale_input_segments(orig_seg_by_net, scope_ids, final_segments,
         full_sig=_seg_span_sig, pos_sig=_seg_span_sig, final_ids=final_ids)
 
 
+def late_checkpoint_stop(already: bool, before: str) -> bool:
+    """KICAD_STOP_FILE honoured past the single-ended loop (SilkRoute #2566).
+
+    The single-ended loop polls the stop file between nets; nothing after it
+    did, so a run that had finished its main pass and was then inside the
+    multi-point taps, the rescue or the terminal escalation could only be
+    killed -- and KRT writes the board only at the end, so the kill threw the
+    routed copper away (TFBGA-216: 56 of 64 nets routed, no board). Called at
+    each later phase boundary: once the file exists every remaining routing
+    pass is skipped and the run falls through to the WRITE, exactly as the
+    single-ended checkpoint stop does. ``already`` is the current stop state.
+    """
+    if already:
+        return True
+    stop_file = env_knobs.STOP_FILE
+    if stop_file and os.path.exists(stop_file):
+        print(f"\nCHECKPOINT STOP (KICAD_STOP_FILE): {stop_file} exists before "
+              f"{before}; skipping the remaining passes and writing the board as-is")
+        return True
+    return False
+
+
+def stop_aware_cancel(cancel_check):
+    """``cancel_check`` that is also true once KICAD_STOP_FILE exists (#2566),
+    for the passes that honour a cancel at a net / edge boundary and keep the
+    copper already landed (Phase 3, rescue, terminal escalation, the casualty
+    reconcile's restore-only branch)."""
+    stop_file = env_knobs.STOP_FILE
+    if not stop_file:
+        return cancel_check
+
+    def _check():
+        return bool(cancel_check and cancel_check()) or os.path.exists(stop_file)
+    return _check
+
+
 def _write_passthrough_output(input_file: str, output_file: str) -> None:
     """Write the output as an unchanged copy of the input (issue #86).
 
@@ -2378,6 +2414,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if _ckpt_stop:
         print("Checkpoint stop: skipping reroute/length-match/Phase 3/rescue/"
               "cleanup/reconciliation; writing the board as-is")
+    # #2566: the single-ended stop skips the casualty reconcile too (its
+    # documented semantics); a LATER stop does not -- it runs restore-only.
+    _se_ckpt_stop = _ckpt_stop
+    _late_cancel = stop_aware_cancel(cancel_check)
+    _ckpt_stop = late_checkpoint_stop(_ckpt_stop, "the reroute loop")
 
     # Run reroute loop for nets that were ripped during diff pair or single-ended routing
     rq_successful, rq_failed, rq_time, rq_iterations, route_index = (0, 0, 0.0, 0, route_index) if _ckpt_stop else run_reroute_loop(
@@ -2416,6 +2457,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         if progress_callback:
             progress_callback(current, num_multipoint_nets, f"Multi-point: {net_name}")
 
+    _ckpt_stop = late_checkpoint_stop(_ckpt_stop, "the multi-point taps (Phase 3)")
     if not _ckpt_stop:
       run_phase3_tap_routing(
         state=state,
@@ -2433,8 +2475,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         track_proximity_cache=track_proximity_cache,
         layer_map=layer_map,
         progress_callback=phase3_progress_callback,
-        cancel_check=cancel_check,
+        cancel_check=_late_cancel,
     )
+    _ckpt_stop = late_checkpoint_stop(_ckpt_stop, "the #134 recovery")
 
     # Issue #134: nets whose stale copper would have shorted another net on
     # restore were left ripped instead of re-added (collision-safe restore).
@@ -2564,8 +2607,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # restored copper colliding with newly routed copper); honest 'unrecovered'
     # when nothing safe can be re-instated. Engine-side, so the GUI inherits.
     from diff_pair_custody import run_casualty_reconcile
-    casualty_summary = None if _ckpt_stop else run_casualty_reconcile(
-        state, progress_callback=progress_callback, cancel_check=cancel_check)
+    casualty_summary = None if _se_ckpt_stop else run_casualty_reconcile(
+        state, progress_callback=progress_callback, cancel_check=_late_cancel)
+    _ckpt_stop = late_checkpoint_stop(_ckpt_stop, "the net rescue")
 
     # Issues #331/#371: last-chance scoped fine-parameter rescue for nets the
     # whole pipeline (main loop, rip-up ladder, reroute loop, Phase 3, #134
@@ -2579,7 +2623,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     from net_rescue import rescue_failed_nets
     rescue_summary = None if _ckpt_stop else rescue_failed_nets(
         state, single_ended_nets, net_clearances=net_clearances,
-        progress_callback=progress_callback, cancel_check=cancel_check)
+        progress_callback=progress_callback, cancel_check=_late_cancel)
+    _ckpt_stop = late_checkpoint_stop(_ckpt_stop, "the terminal escalation")
 
     # Terminal geometry escalation ("better than shipping opens",
     # 2026-08-05): whole-net retry with track width + via size marching down
@@ -2611,7 +2656,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     terminal_escalation_summary = None if _ckpt_stop else \
         terminal_geometry_escalation(
             state, _esc_scope, net_clearances=net_clearances,
-            progress_callback=progress_callback, cancel_check=cancel_check)
+            progress_callback=progress_callback, cancel_check=_late_cancel)
+    _ckpt_stop = late_checkpoint_stop(_ckpt_stop, "the post-route cleanup")
 
     # Main-pass pre-existing rips (0805): pull every RIPPED pre-existing net
     # into the stale-strip scope -- a rerouted victim's ORIGINAL input copper
