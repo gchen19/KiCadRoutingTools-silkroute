@@ -78,6 +78,20 @@ under the cancel); the single-ended stop keeps its old semantics. With no
 `KICAD_STOP_FILE` set nothing changes
 (`tests/test_2566_late_checkpoint_stop.py`).
 
+**A stop file read inside a Phase 3 rip-up cascade (SilkRoute #2732).** The
+third engine change on this line. #2566's stop reached Phase 3 only at net
+boundaries, so a net already inside its rip-up cascade (rip a blocker, retry
+the tap, re-route the victims, rip again for a victim) ran the cascade out
+first -- NRST on the TFBGA-216 board spent 198 s there, longer than the
+caller's grace window. `run_phase3_tap_routing` now parks its stop-aware
+`cancel_check` on the state and the cascade frames poll it (`_cascade_stop`):
+`try_phase3_ripup` starts no new cascade and checks before every rung, and on a
+successful retry seen with the stop it DROPS the retry before the victims
+re-route; `_retry_victim_main_with_ripup` checks before every rung; the victim
+re-route skips its two ladders. A failed rung commits nothing, so each bail is
+the existing restore path and puts back the exact pre-cascade copper. No stop
+and no caller cancel: nothing changes (`tests/test_2732_cascade_stop.py`).
+
 **Plane repair honours FORBIDDEN layers too (SilkRoute #2511).** The third
 engine change, on top of #2566's. `repair_planes` (the in-run plane
 finalize, #562) forwarded
