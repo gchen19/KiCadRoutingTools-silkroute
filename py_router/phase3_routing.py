@@ -42,6 +42,23 @@ from terminal_colors import RED, RESET
 _TAP_CROSS_SCAN = env_knobs.TAP_CROSS_SCAN
 
 
+def _cascade_stop(state) -> bool:
+    """True once a stop is requested inside a Phase 3 rip-up cascade (#2732).
+
+    run_phase3_tap_routing parks its ``cancel_check`` (stop-aware since #2566:
+    true once KICAD_STOP_FILE exists) on ``state``; the cascade frames below it
+    -- try_phase3_ripup, _retry_victim_main_with_ripup and the victim re-route
+    -- poll it at every rung. No cancel parked (the seam re-ask, a run with no
+    stop file and no caller cancel): always False, so nothing changes.
+    """
+    check = getattr(state, '_phase3_cancel', None)
+    return bool(check and check())
+
+
+def _print_cascade_stop(name, what):
+    print(f"    (stop requested inside {name}'s rip-up cascade: {what})")
+
+
 @dataclass
 class Phase3Stats:
     """Statistics from Phase 3 routing."""
@@ -595,6 +612,9 @@ def run_phase3_tap_routing(
     print(f"Multi-point Phase 3: Routing {total_tap_edges} tap connections")
     print("=" * 60)
 
+    # #2732: the rip-up cascade frames poll the same stop at every rung.
+    state._phase3_cancel = cancel_check
+
     # Track nets that were ripped during Phase 3 tap routing
     phase3_ripped_nets = []  # List of (net_id, saved_result, ripped_ids, was_in_results)
 
@@ -820,6 +840,7 @@ def run_phase3_tap_routing(
             results, track_proximity_cache, layer_map, base_obstacles, gnd_net_id
         )
 
+    state._phase3_cancel = None   # #2732: later seam re-asks poll nothing
     stats.total_time = time.time() - start_time
     return stats
 
@@ -848,6 +869,9 @@ def try_phase3_ripup(
     frame knows its full nested rip TREE (not just its direct victims).
     """
     net_name = pcb_data.nets[net_id].name if net_id in pcb_data.nets else f"net_{net_id}"
+    if _cascade_stop(state):   # #2732: no new cascade once the stop is seen
+        _print_cascade_stop(net_name, "not starting one")
+        return None
 
     # Collect all blocked cells from failed edges. Keep the failing TARGET
     # position (audit RIPUP_ATTRIBUTION_REVIEW: it was stored per edge and
@@ -982,6 +1006,12 @@ def try_phase3_ripup(
     original_failed_count = completed_result.get('tap_edges_failed', 0)
 
     for N in range(1, config.max_rip_up_count + 1):
+        # #2732: a stop seen between rungs ends the ladder here. Only rips
+        # have happened since the cascade began (a failed retry commits
+        # nothing), so the restore below puts back the exact pre-cascade board.
+        if _cascade_stop(state):
+            _print_cascade_stop(net_name, f"no rung N={N}; restoring what it ripped")
+            break
         # For N > 1, re-analyze from the last retry's blocked cells
         if N > 1 and last_retry_blocked_cells:
             print(f"    Re-analyzing {len(last_retry_blocked_cells)} blocked cells from N={N-1} retry:")
@@ -1104,6 +1134,15 @@ def try_phase3_ripup(
 
         if retry_result:
             retry_failed = retry_result.get('tap_edges_failed', 0)
+            if retry_failed < original_failed_count and _cascade_stop(state):
+                # #2732: the retry tap is not committed yet and its victims
+                # have not re-routed -- the long part of a cascade (NRST on
+                # TFBGA-216: 198 s). Drop the retry and fall through to the
+                # restore: the net keeps its original taps, the victims their
+                # original copper, and the run gets to its WRITE.
+                _print_cascade_stop(net_name, f"dropping the N={N} retry "
+                                    f"before its victims re-route")
+                break
             if retry_failed < original_failed_count:
                 print(f"    {net_name}: Retry SUCCESS (N={N}): {original_failed_count} -> {retry_failed} failed edges")
 
@@ -1454,6 +1493,9 @@ def _retry_victim_main_with_ripup(
     ripped_canonical_ids = set()
     last_blocked = blocked
     for N in range(1, config.max_rip_up_count + 1):
+        if _cascade_stop(state):   # #2732: failed rungs commit nothing
+            _print_cascade_stop(victim_name, f"no victim rung N={N}")
+            break
         if N > 1 and last_blocked:
             fresh = analyze_frontier_blocking(
                 last_blocked, pcb_data, config, routed_net_paths,
@@ -1656,7 +1698,8 @@ def _reroute_phase3_ripped_nets(
         nested_ripped_items = []
         if ((result is None or result.get('failed') or not result.get('path'))
                 and config.max_rip_up_count > 0
-                and reroute_depth < config.max_rip_up_count):
+                and reroute_depth < config.max_rip_up_count
+                and not _cascade_stop(state)):    # #2732
             retry, nested_ripped_items = _retry_victim_main_with_ripup(
                 ripped_net_id, was_multipoint, result,
                 pcb_data, config, state, routed_net_ids, remaining_net_ids,
@@ -1751,7 +1794,10 @@ def _reroute_phase3_ripped_nets(
                     failed_edge_blocking = tap_result.get('failed_edge_blocking', {})
                     original_failed_count = tap_result.get('tap_edges_failed', 0)
 
-                    if failed_edge_blocking and original_failed_count > 0 and reroute_depth < config.max_rip_up_count and config.max_rip_up_count > 0:
+                    if (failed_edge_blocking and original_failed_count > 0
+                            and reroute_depth < config.max_rip_up_count
+                            and config.max_rip_up_count > 0
+                            and not _cascade_stop(state)):    # #2732
                         all_blocked_cells = []
                         for edge_key, entry in failed_edge_blocking.items():
                             all_blocked_cells.extend(entry[0])
