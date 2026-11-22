@@ -107,6 +107,22 @@ engine's `routing_layers`
 boards this also makes positive per-layer costs line up and lets `*.Cu`
 pads expand onto every routed layer in the repair's obstacle maps.
 
+**One honest tally across the plane finalize's nested sub-runs (SilkRoute
+#2805).** A summary fix, not a routing change (the UFBGA-81 fixture's stdout
+is byte-identical apart from the scope stamp and the MIN line). Run as a script,
+route.py is `__main__`, and repair_planes' `from route import batch_route`
+loaded a second copy of the module with its own empty summary sink and its own
+#562 finalize depth: the finalize's "immediate reconnect" stamped its one-net
+JSON_SUMMARY `scope: "run"` and reset the run's protected-net record. And
+`merge_summaries` took `successful` last-wins, so JSON_SUMMARY_MIN reported a
+reconciled run's LAST lap (`routed: 0` with 22 of 32 nets routed). The sink,
+the reconcile-raised flag and the finalize depth now live in `route_summary`
+(one state for both copies, as the GUI front always had); a sub-run inside the
+finalize stamps `scope: "nested"`, which wins no state key in the merge and
+folds per net where no later pass re-classified the net; and the merged
+`successful` / `failed` are recounted from the absolute per-net failure state
+(`tests/test_2805_nested_summary_scope.py`).
+
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
 `bench/`) stays as history. Its capabilities were either shipped upstream in

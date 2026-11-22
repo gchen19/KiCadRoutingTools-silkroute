@@ -312,28 +312,34 @@ def _empty_results_data() -> dict:
     }
 
 
-# --json-out collects every JSON_SUMMARY this process emits -- the first pass
-# and, when it fires, the reconciliation sub-run's -- so the file carries ONE
-# merged tally instead of whichever emission a reader happened to scrape.
-_SUMMARY_SINK: List[dict] = []
-_RECONCILE_RAISED = [False]
+# --json-out collects every JSON_SUMMARY this process emits -- the first pass,
+# the plane finalize's nested sub-runs and, when they fire, the reconciliation
+# laps -- so the file carries ONE merged tally instead of whichever emission a
+# reader happened to scrape. The sink, the raise flag and the finalize depth
+# below live in route_summary, not here: run as a script this module is
+# `__main__`, and the finalize's `from route import batch_route` loads a second
+# copy of it that must see the SAME state (SilkRoute #2805).
+from route_summary import (SUMMARY_SINK as _SUMMARY_SINK,
+                           RECONCILE_RAISED as _RECONCILE_RAISED,
+                           FINALIZE_DEPTH as _FINALIZE_DEPTH,
+                           NESTED_SCOPE as _NESTED_SCOPE)
 
 # #562 finalize re-entry guard. batch_route's plane finalize calls
 # repair_planes, whose own rip-casualty / pad-repair sub-runs call batch_route
 # again -- if such a sub-run finalizes, the two recurse without bound
 # (measured 57 levels and ~7 GB on one corpus board). The sub-runs now pass
 # final_reconcile=False, and this flag is the structural backstop so a future
-# caller that forgets cannot reintroduce the recursion.
-_PLANE_FINALIZE_DEPTH = 0
+# caller that forgets cannot reintroduce the recursion. Shared across both
+# copies of this module (see _SUMMARY_SINK above), or the CLI's sub-runs, which
+# run in the second copy, would never see it.
 
 
 def _finalize_depth(delta: int) -> None:
-    global _PLANE_FINALIZE_DEPTH
-    _PLANE_FINALIZE_DEPTH = max(0, _PLANE_FINALIZE_DEPTH + delta)
+    _FINALIZE_DEPTH[0] = max(0, _FINALIZE_DEPTH[0] + delta)
 
 
 def _plane_finalize_active() -> bool:
-    return _PLANE_FINALIZE_DEPTH > 0
+    return _FINALIZE_DEPTH[0] > 0
 
 
 def _emit_summary_min(gate_report: Optional[dict] = None,
@@ -4323,7 +4329,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Derived from the sink rather than a new kwarg, because the sink's own
     # contract already IS this distinction: "the first pass and, when it fires,
     # the reconciliation sub-run's".
-    summary['scope'] = 'run' if not _SUMMARY_SINK else 'reconciliation-subset'
+    #
+    # A sub-run INSIDE the plane finalize (its casualty reconnects and pad
+    # repairs) is neither: it covers the one or two nets it re-routed, and
+    # stamping it from the sink alone called it 'run' on the CLI (a second
+    # module copy with an empty sink) and 'reconciliation-subset' on the GUI.
+    # Either way a reader took it for the run's tally (SilkRoute #2805).
+    if _plane_finalize_active():
+        summary['scope'] = _NESTED_SCOPE
+    else:
+        summary['scope'] = ('run' if not _SUMMARY_SINK
+                            else 'reconciliation-subset')
     if summary['scope'] != 'run':
         # These are recomputed over the WHOLE board even in the subset pass, so
         # a reader merging tallies must not add them twice.
