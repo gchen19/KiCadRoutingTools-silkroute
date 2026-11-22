@@ -118,6 +118,36 @@ def _fold_nested(merged: Dict, nested: Dict, later: set) -> None:
                if _mp_name(d) not in later])
 
 
+def _rebuild_routed(merged: Dict, passes: List[Dict]) -> None:
+    """Re-derive `routed_single` from every pass, in place.
+
+    `routed_single` used to be last-wins like any other state key, so a
+    reconciled run's `--json-out` listed only the LAST lap's recoveries
+    (SilkRoute #2854: an empty list on the UFBGA-81 fixture beside
+    `successful: 22`). A lap re-routes only the nets left open, so its list
+    is subset-scoped, while the failure lists are absolute (see
+    _merge_passes). The run's routed nets are therefore every net the first
+    pass classified -- routed or not -- plus every net a later pass routed,
+    minus what is still open at the end. The first pass's failures count in
+    because a net it left open that nothing holds open at the end was closed
+    by somebody: a lap, or the finalize before a lap skipped it as "Already
+    fully connected" (the same reasoning as _recount, so the list's length
+    is the recounted `successful`). Order: first-seen, pass by pass.
+    """
+    if len(passes) < 2:
+        return
+    open_after = _failure_names(merged)
+    first = passes[0]
+    seen: List[str] = []
+    for names in ([first.get('routed_single') or []]
+                  + [sorted(_failure_names(first) - {None})]
+                  + [p.get('routed_single') or [] for p in passes[1:]]):
+        for n in names:
+            if n not in open_after and n not in seen:
+                seen.append(n)
+    merged['routed_single'] = seen
+
+
 def _recount(merged: Dict, first: Dict, open_before: set) -> None:
     """Re-derive `successful` / `failed` from the per-net state, in place.
 
@@ -170,6 +200,7 @@ def merge_summaries(summaries: List[Dict], aborted: bool = False) -> Optional[Di
         merged[key] = sum(s.get(key, 0) for s in summaries)
     if aborted or len(summaries) == 1:
         return merged
+    _rebuild_routed(merged, passes)
     open_before = _failure_names(merged)
     for i, s in enumerate(summaries):
         if fold and s.get('scope') == NESTED_SCOPE:
