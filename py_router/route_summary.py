@@ -24,7 +24,31 @@ from typing import Dict, List, Optional
 
 __all__ = ['merge_summaries', 'merge_route_summaries', 'summary_min',
            'write_summary_file', 'SUMMARY_RE', 'SUMMARY_MIN_RE',
-           'RECONCILE_ABORTED', 'EFFORT_KEYS']
+           'RECONCILE_ABORTED', 'EFFORT_KEYS', 'NESTED_SCOPE', 'SUMMARY_SINK',
+           'RECONCILE_RAISED', 'FINALIZE_DEPTH']
+
+# ONE run's summary state lives HERE, not as route.py module globals
+# (SilkRoute #2805). Run as a script, route.py is `__main__`, and the plane
+# finalize's sub-runs (repair_planes: `from route import batch_route`) import a
+# SECOND copy of it under the name `route`, with its own globals. That copy's
+# sink was always empty, so its "immediate reconnect" summary claimed
+# `scope: "run"`, reset the run's protected-net record, and never reached the
+# merged tally; and the #562 finalize re-entry guard was invisible to it. Both
+# copies import this module, so they share one sink, one raise flag and one
+# finalize depth -- as the GUI front, which imports `route` once, always did.
+#
+# `--json-out` collects every JSON_SUMMARY this process emits -- the first pass,
+# the plane finalize's nested sub-runs, and the reconciliation laps -- so the
+# file carries ONE merged tally instead of whichever emission a reader scraped.
+SUMMARY_SINK: List[Dict] = []
+RECONCILE_RAISED = [False]
+FINALIZE_DEPTH = [0]
+
+# The scope a batch_route sub-run stamps when it runs INSIDE the plane finalize
+# (a rip-casualty reconnect, a pad repair). Its summary covers the one or two
+# nets it re-routed, so it is neither the run nor a reconciliation subset, and
+# merge_summaries folds it per net instead of letting it win anything.
+NESTED_SCOPE = 'nested'
 
 SUMMARY_RE = re.compile(r'JSON_SUMMARY: (\{.*\})')
 
@@ -46,8 +70,120 @@ RECONCILE_ABORTED = 'final reconciliation pass failed:'
 EFFORT_KEYS = ('total_iterations', 'total_vias', 'total_time')
 
 
+def _mp_name(entry) -> Optional[str]:
+    return entry.get('net_name') if isinstance(entry, dict) else entry
+
+
+def _failure_names(s: Dict) -> set:
+    """Every net a summary holds open: the single-ended failure lists plus the
+    multipoint ones."""
+    names = set(s.get('failed_single') or [])
+    names |= set(s.get('open_single') or [])
+    names |= {_mp_name(d) for d in (s.get('failed_multipoint') or [])}
+    return names
+
+
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _fold_nested(merged: Dict, nested: Dict, later: set) -> None:
+    """Fold ONE nested sub-run's per-net verdicts into `merged`, in place.
+
+    Each net it re-routed takes its word, unless a LATER pass (a reconciliation
+    lap) classified that net again -- the later pass ran on the board the
+    nested one left, so its word is newer. Every counter and every other net
+    stays the passes'; the nested totals cover only its own one or two nets.
+    """
+    routed = set(nested.get('routed_single') or []) - later
+    opened = _failure_names(nested) - later
+    touched = routed | opened
+    if not touched:
+        return
+    have = set(merged.get('routed_single') or [])
+    merged['routed_single'] = ([n for n in (merged.get('routed_single') or [])
+                                if n not in opened]
+                               + sorted(routed - have))
+    for key in ('failed_single', 'open_single'):
+        if key in merged or key in nested:
+            merged[key] = ([n for n in (merged.get(key) or [])
+                            if n not in touched]
+                           + [n for n in (nested.get(key) or [])
+                              if n not in later])
+    if 'failed_multipoint' in merged or 'failed_multipoint' in nested:
+        merged['failed_multipoint'] = (
+            [d for d in (merged.get('failed_multipoint') or [])
+             if _mp_name(d) not in touched]
+            + [d for d in (nested.get('failed_multipoint') or [])
+               if _mp_name(d) not in later])
+
+
+def _recount(merged: Dict, first: Dict, open_before: set) -> None:
+    """Re-derive `successful` / `failed` from the per-net state, in place.
+
+    `successful` used to be last-wins like any other state key, so a reconciled
+    run reported the LAST lap's recoveries as the run's routed count (SilkRoute
+    #2805: `routed: 0` on a board with 22 nets routed -- the second lap
+    recovered nothing). The failure lists ARE absolute (see merge_summaries),
+    so the run's count is the first pass's plus every net it left open that
+    nothing holds open at the end, minus every net it routed that something
+    does -- which also counts the nets a reconciliation lap skips as "Already
+    fully connected" (closed by the finalize or a casualty reconnect in
+    between), which no lap's own `successful` includes.
+
+    `failed` stays the last pass's (absolute) count, moved by whatever the
+    nested folds changed after it.
+    """
+    open_after = _failure_names(merged)
+    if _is_int(first.get('successful')):
+        f0 = _failure_names(first)
+        r0 = set(first.get('routed_single') or [])
+        merged['successful'] = (first['successful'] + len(f0 - open_after)
+                                - len((open_after & r0) - f0))
+    if _is_int(merged.get('failed')):
+        merged['failed'] = max(0, merged['failed']
+                               + len(open_after - open_before)
+                               - len(open_before - open_after))
+
+
 def merge_summaries(summaries: List[Dict], aborted: bool = False) -> Optional[Dict]:
     """Reduce one-or-more summary dicts to a single tally.
+
+    The run's PASSES -- the first pass and its reconciliation laps -- merge by
+    `_merge_passes`. A `scope: "nested"` summary (a sub-run inside the plane
+    finalize, SilkRoute #2805) is not a pass: it wins no state key, it adds its
+    effort, and its per-net verdicts fold in where no later pass re-classified
+    the net. Then `successful` / `failed` are recounted from the per-net state
+    (`_recount`). A single summary, or an aborted reconciliation (pass 1
+    wholesale, which is what is on disk), keeps its own counters.
+    """
+    if not summaries:
+        return None
+    passes = [s for s in summaries if s.get('scope') != NESTED_SCOPE]
+    fold = bool(passes)
+    if not fold:
+        # Nothing but nested emissions (no outer pass printed): there is no
+        # better word than theirs, so merge them as passes, as before #2805.
+        passes = list(summaries)
+    merged = _merge_passes(passes, aborted)
+    for key in EFFORT_KEYS:
+        merged[key] = sum(s.get(key, 0) for s in summaries)
+    if aborted or len(summaries) == 1:
+        return merged
+    open_before = _failure_names(merged)
+    for i, s in enumerate(summaries):
+        if fold and s.get('scope') == NESTED_SCOPE:
+            later: set = set()
+            for t in summaries[i + 1:]:
+                if t.get('scope') != NESTED_SCOPE:
+                    later |= _failure_names(t) | set(t.get('routed_single') or [])
+            _fold_nested(merged, s, later)
+    _recount(merged, passes[0], open_before)
+    return merged
+
+
+def _merge_passes(summaries: List[Dict], aborted: bool = False) -> Optional[Dict]:
+    """Reduce the run's passes (no nested sub-runs) to a single tally.
 
     Per field class:
 
