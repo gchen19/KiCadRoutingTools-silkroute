@@ -148,7 +148,27 @@ def _rebuild_routed(merged: Dict, passes: List[Dict]) -> None:
     merged['routed_single'] = seen
 
 
-def _recount(merged: Dict, first: Dict, open_before: set) -> None:
+def _uncounted_open(s: Dict) -> set:
+    """The nets a pass holds open that its own `failed` does NOT count.
+
+    A pass's `failed` is scoped to its --nets (route.py derives it as scope
+    minus fully routed), but its failure lists also carry nets OUTSIDE that
+    scope it broke on the way -- a reconciliation lap skips a net as "Already
+    fully connected", rips it as a blocker, and the coverage gate reports it
+    in `failed_multipoint` (SilkRoute #2877). route.py names those
+    `ripped_open_uncounted` (older summaries: `ripped_open`, or the coverage
+    gate's own `coverage_gate_nets`).
+    """
+    for key in ('ripped_open_uncounted', 'ripped_open', 'coverage_gate_nets'):
+        if key in s:
+            counted = set(s.get('failed_single') or []) | set(
+                s.get('open_single') or [])
+            return set(s.get(key) or []) - counted
+    return set()
+
+
+def _recount(merged: Dict, first: Dict, open_before: set,
+             last: Optional[Dict] = None) -> None:
     """Re-derive `successful` / `failed` from the per-net state, in place.
 
     `successful` used to be last-wins like any other state key, so a reconciled
@@ -162,7 +182,10 @@ def _recount(merged: Dict, first: Dict, open_before: set) -> None:
     between), which no lap's own `successful` includes.
 
     `failed` stays the last pass's (absolute) count, moved by whatever the
-    nested folds changed after it.
+    nested folds changed after it -- plus the nets that pass holds open but
+    leaves out of its own scoped count (`_uncounted_open`): without them a
+    net a lap skipped "Already fully connected" and then broke was in
+    neither `successful` nor `failed` (SilkRoute #2877: 19 + 12 of 32).
     """
     open_after = _failure_names(merged)
     if _is_int(first.get('successful')):
@@ -171,7 +194,8 @@ def _recount(merged: Dict, first: Dict, open_before: set) -> None:
         merged['successful'] = (first['successful'] + len(f0 - open_after)
                                 - len((open_after & r0) - f0))
     if _is_int(merged.get('failed')):
-        merged['failed'] = max(0, merged['failed']
+        extra = _uncounted_open(last) & open_before if last else set()
+        merged['failed'] = max(0, merged['failed'] + len(extra)
                                + len(open_after - open_before)
                                - len(open_before - open_after))
 
@@ -209,7 +233,7 @@ def merge_summaries(summaries: List[Dict], aborted: bool = False) -> Optional[Di
                 if t.get('scope') != NESTED_SCOPE:
                     later |= _failure_names(t) | set(t.get('routed_single') or [])
             _fold_nested(merged, s, later)
-    _recount(merged, passes[0], open_before)
+    _recount(merged, passes[0], open_before, passes[-1])
     return merged
 
 
