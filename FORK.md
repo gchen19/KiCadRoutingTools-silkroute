@@ -123,6 +123,17 @@ folds per net where no later pass re-classified the net; and the merged
 `successful` / `failed` are recounted from the absolute per-net failure state
 (`tests/test_2805_nested_summary_scope.py`).
 
+**The width neck honours the net's rule minimum (SilkRoute #2860).**
+`neck_wide_segments_grazing_pads` narrowed every wide segment grazing a
+foreign pad's bounding circle to the layer default (the Default class width),
+even when the net's own `.kicad_dru` declared `(constraint track_width (min
+...))` above it: on SilkRoute's #2641 impedance board (RF_FEED 0.35 mm,
+USB_D+/- 0.266 mm) that was 8 KiCad `track_width` errors for grazes KiCad did
+not see. The neck width is now the layer default raised to
+`config.rules.floor('track_width', net, layer)`; a segment already at its
+floor is left for the DRC report (`tests/test_2860_neck_respects_rule_floor.py`).
+A board without a width rule above the Default necks exactly as before.
+
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
 `bench/`) stays as history. Its capabilities were either shipped upstream in
