@@ -2709,6 +2709,21 @@ def _pt_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: floa
     return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
 
+def _rule_track_width_floor(config, net_id, layer) -> float:
+    """The smallest track width the board's design rules accept for ``net_id``
+    on ``layer`` (``config.rules``, the #530 resolver: a .kicad_dru
+    ``track_width`` min, else the board minimum), 0.0 when no rules are
+    installed or they cannot be resolved. SilkRoute #2860."""
+    rules = getattr(config, 'rules', None)
+    if rules is None:
+        return 0.0
+    try:
+        f = rules.floor('track_width', net_id, layer)
+    except Exception:                                          # noqa: BLE001
+        return 0.0
+    return float(f) if f else 0.0
+
+
 def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
     """Neck any routed segment wider than its layer default that VIOLATES clearance
     with a foreign-net pad on its layer.
@@ -2719,6 +2734,8 @@ def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
     overlaps the neighbouring foreign pad on a fine-pitch part (VSYS->U7.D1 shorting
     GND pad U7.C1). Necking the offending segment to the layer default restores
     clearance without moving the centreline, so connectivity is preserved.
+    The neck width is the layer default raised to the net's design-rule
+    track_width minimum (SilkRoute #2860), never below it.
 
     Only segments that (a) violate at full width AND (b) clear at the default width
     are necked -- a legitimately-clear wide trunk is left alone, and a violation
@@ -2741,7 +2758,13 @@ def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
     necked = 0
     for r in results:
         for seg in r.get('new_segments', []):
-            default_w = config.get_track_width(seg.layer)
+            # SilkRoute #2860: never neck below the width DRC demands of THIS
+            # net -- a .kicad_dru (constraint track_width (min ...)) on an
+            # impedance net sits above the layer default, and necking to the
+            # default traded a conservative bounding-circle graze for a
+            # certain track_width error.
+            default_w = max(config.get_track_width(seg.layer),
+                            _rule_track_width_floor(config, seg.net_id, seg.layer))
             if seg.width <= default_w + 1e-9:
                 continue
             own = _own(seg.net_id)
