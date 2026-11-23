@@ -1245,14 +1245,31 @@ def _neck_pair_partner_grazes(p_segs, n_segs, config, pcb_data):
 
     Applied to EVERY segment pairwise: the coupled middle keeps the pair gap
     (>= clearance) by construction, so only genuine attach-region violations
-    neck. Widths only shrink (floored at the fab minimum), the centreline never
+    neck. Widths only shrink (floored at the fab minimum raised to the net's
+    design-rule track_width min, SilkRoute #2876), the centreline never
     moves, so coupling and connectivity are untouched. P is necked against N
     first, then N against P's (possibly necked) widths -- one side clearing the
     mutual gap is enough, so this settles in one pass. Returns segments necked.
     """
     from single_ended_routing import _fab_track_floor
     from pcb_modification import _seg_seg_min_dist
-    floor = _fab_track_floor(pcb_data)
+    fab_floor = _fab_track_floor(pcb_data)
+    _tf = getattr(config, 'track_floor', None)
+    _floor_memo = {}
+
+    def _floor(s):
+        # SilkRoute #2876: the fab minimum raised to THIS net's design-rule
+        # track_width min on THIS layer (#530 `config.track_floor`) -- a
+        # USB pair under (constraint track_width (min 0.266mm)) necked to
+        # the 0.127 fab floor ships KiCad track_width errors.
+        if _tf is None:
+            return fab_floor
+        key = (s.net_id, s.layer)
+        hit = _floor_memo.get(key)
+        if hit is None:
+            hit = _floor_memo[key] = _tf(s.net_id, s.layer, fab_floor)
+        return hit
+
     necked = 0
 
     # P and N are DIFFERENT NETS, so the clearance between them is KiCad's
@@ -1289,7 +1306,7 @@ def _neck_pair_partner_grazes(p_segs, n_segs, config, pcb_data):
                 allowed_half = (d - o.width / 2.0
                                 - _pair_clearance(s.net_id, o.net_id) - 2e-4)
                 if allowed_half < s.width / 2.0 - 1e-9:
-                    new_w = max(floor, 2.0 * allowed_half)
+                    new_w = max(_floor(s), 2.0 * allowed_half)
                     if new_w < s.width - 1e-9:
                         s.width = round(new_w, 4)
                         necked += 1

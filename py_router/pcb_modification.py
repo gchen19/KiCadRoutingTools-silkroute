@@ -3537,7 +3537,8 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
                            clearance: float = 0.1,
                            check_foreign_segments: bool = False,
                            keep_input_copper: bool = False,
-                           net_clearances=None) -> Tuple[int, int, List[Segment]]:
+                           net_clearances=None,
+                           config=None) -> Tuple[int, int, List[Segment]]:
     """Drop a segment that grazes a FOREIGN pad/via below clearance when the net
     stays fully connected without it (issue #224).
 
@@ -3551,7 +3552,8 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
     obstacle-exempt endpoint region, so at tight connector / fine pad pitch it can
     sit sub-clearance to a NEIGHBOURING foreign pad -- a route.py launch jog, a
     repair_planes tap. `_neck_terminal_grazes` only narrows such a
-    segment and is floored at the fab track minimum, so a sub-floor graze survives
+    segment and is floored at the fab track minimum (raised to the net's rule
+    min when ``config`` is passed, SilkRoute #2876), so a sub-floor graze survives
     to DRC. But these grazing segments are frequently a REDUNDANT detour/appendix:
     the adjacent (wider) copper already overlaps enough to carry the connection, so
     dropping the grazing segment leaves the net fully connected and removes the
@@ -3765,6 +3767,10 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
                             d = dd
                 allowed = 2.0 * (d - eff - 1e-4)
                 floor = _fab_track_floor(pcb_data)
+                if config is not None and hasattr(config, 'track_floor'):
+                    # SilkRoute #2876: never neck below the net's own
+                    # design-rule track_width min (#530 `track_floor`).
+                    floor = config.track_floor(s.net_id, s.layer, floor)
                 if (allowed >= floor - 1e-9 and allowed < s.width - 1e-9
                         and id(s) in routed_seg_ids):
                     # Necking mutates width in place, which only the writer's

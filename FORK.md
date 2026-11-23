@@ -134,6 +134,20 @@ not see. The neck width is now the layer default raised to
 floor is left for the DRC report (`tests/test_2860_neck_respects_rule_floor.py`).
 A board without a width rule above the Default necks exactly as before.
 
+**The other neck passes honour it too (SilkRoute #2876).** Four more sites
+narrowed a track without the net's rule floor: the diff-pair partner neck
+(`_neck_pair_partner_grazes`, floored at the bare fab minimum -- a 0.266 mm
+USB pair could be necked to 0.127), the terminal-graze neck
+(`_neck_terminal_grazes`, whose #530 floor was resolved with `layer=None`, so
+a layer-conditioned rule never raised it), the graze-prune soft-joint neck in
+`prune_grazing_segments` (fab minimum only; `cleanup_pipeline` now passes
+`config`), and the routing-time neck-down width (`_neck_width_for_net`, no
+floor at all). The three graze rescues floor at `config.track_floor(net,
+layer, fab)` (so `--escalation fab` still waives board floors, as #530
+intends); the design neck-down floors at the rule min always, like #2860
+(`tests/test_2876_neck_passes_respect_rule_floor.py`). route_planes'
+`_neck_plane_segments` has no rules object and is unchanged.
+
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
 `bench/`) stays as history. Its capabilities were either shipped upstream in

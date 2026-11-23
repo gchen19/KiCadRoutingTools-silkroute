@@ -829,10 +829,26 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
 
     `floor` defaults to the board's fab track-width minimum (issue #176): necking
     to the grid step (0.05 mm) used to emit sub-fab-floor copper."""
-    if floor is None:
-        # #530: the fab floor raised to this net's own rule / board minimum.
-        floor = config.track_floor(net_id, None, _fab_track_floor(pcb_data)) \
-            if hasattr(config, 'track_floor') else _fab_track_floor(pcb_data)
+    fixed_floor = floor
+    if fixed_floor is None:
+        _fab = _fab_track_floor(pcb_data)
+        _tf = getattr(config, 'track_floor', None)
+        _layer_floor = {}
+
+        def floor_on(layer):
+            # #530: the fab floor raised to this net's own rule / board
+            # minimum -- resolved on the SEGMENT's layer (SilkRoute #2876),
+            # so a layer-conditioned .kicad_dru track_width min applies too.
+            if _tf is None:
+                return _fab
+            hit = _layer_floor.get(layer)
+            if hit is None:
+                hit = _layer_floor[layer] = max(_tf(net_id, None, _fab),
+                                                _tf(net_id, layer, _fab))
+            return hit
+    else:
+        def floor_on(layer):
+            return fixed_floor
     # #436: neck against the moving net's own class floor, folding each foreign
     # object's class excess, so a terminal grazing a wider (controlled-impedance)
     # neighbour necks to the pairwise max(classOwn, classForeign), not the flat
@@ -864,6 +880,7 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
                                       net_clearances=nc, base_clearance=own_l))
         allowed_half = d - own_l - 1e-4  # 1e-4: stay just inside the rule
         if allowed_half < s.width / 2.0 - 1e-9:
+            floor = floor_on(s.layer)
             # Hard test BEFORE necking, on the RAW track/via distance: a
             # centreline within floor/2 of a foreign copper EDGE overlaps it
             # at any emittable width -- a physical short, not a graze.
@@ -5466,11 +5483,19 @@ def _neck_width_for_net(config: GridRouteConfig, net_id: int, layer: str) -> flo
     """The width a neck-down narrows to on `layer` for this net: a POWER net
     (configured wider than the layer routing width) necks to the LAYER width,
     exactly as always; an IMPEDANCE-width net (layer width above nominal,
-    KICAD_IMPEDANCE_NECKDOWN allow, #465) necks to the NOMINAL track width."""
+    KICAD_IMPEDANCE_NECKDOWN allow, #465) necks to the NOMINAL track width.
+
+    Either way the neck never goes below the net's design-rule track_width
+    min on `layer` (SilkRoute #2876, the routing-time twin of #2860's
+    post-route neck): a .kicad_dru `(constraint track_width (min ...))` above
+    the layer / nominal width would otherwise ship a KiCad track_width error."""
+    from pcb_modification import _rule_track_width_floor
     lw = config.get_track_width(layer)
     if config.get_net_track_width(net_id, layer) > lw + 1e-9:
-        return lw
-    return min(lw, config.track_width)
+        w = lw
+    else:
+        w = min(lw, config.track_width)
+    return max(w, _rule_track_width_floor(config, net_id, layer))
 
 
 def _neck_pass(segments, config: GridRouteConfig, obstacles, coord: GridCoord,
