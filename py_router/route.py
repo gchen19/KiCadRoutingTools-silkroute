@@ -13,6 +13,18 @@ verifies the version; see CLAUDE.md).
 """
 from __future__ import annotations
 
+# Run as a script, this module is `__main__`; mid-routing, plane_pad_tap ->
+# route_planes and repair_planes do `from route import ...`, which would load
+# a SECOND copy of this file under the name `route`, with its own globals and
+# its own function attributes (#2805 was that split). Alias the name to the
+# running module before any import, so the CLI uses ONE module object, as the
+# GUI (which imports `route` once) always has (SilkRoute #2896). The one
+# constraint this adds is the GUI's own: nothing in this module's top-level
+# import chain may `from route import`.
+if __name__ == "__main__":
+    import sys as _sys
+    _sys.modules.setdefault("route", _sys.modules["__main__"])
+
 #: #937 registry: which door(s) show this tool, and whether it changes
 #: the board. Read by krt_registry.py -- by AST, never imported.
 KRT_TOOL = {'scope': ['routing', 'combined'], 'kind': 'actor'}

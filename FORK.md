@@ -123,6 +123,19 @@ folds per net where no later pass re-classified the net; and the merged
 `successful` / `failed` are recounted from the absolute per-net failure state
 (`tests/test_2805_nested_summary_scope.py`).
 
+**Run as a script, route.py is one module (SilkRoute #2896).** Hardening
+after #2805, not a routing change. Mid-routing, plane_pad_tap -> route_planes'
+top-level `from route import _dump_engine_config` (and repair_planes' `from
+route import batch_route`) loaded a second copy of `__main__` under the name
+`route`; #2805 moved the state that diverged into `route_summary`, and the
+#2855 audit found nothing else that differs today, but the next module global
+or `batch_route.<attr>` would split again. route.py now aliases
+`sys.modules['route']` to `__main__` at its script entry, before any import,
+so the CLI uses one module object as the GUI front always has. The one
+constraint it adds is the GUI's own: nothing in route.py's top-level import
+chain may `from route import`
+(`tests/test_2896_script_route_is_main.py`).
+
 **The width neck honours the net's rule minimum (SilkRoute #2860).**
 `neck_wide_segments_grazing_pads` narrowed every wide segment grazing a
 foreign pad's bounding circle to the layer default (the Default class width),
