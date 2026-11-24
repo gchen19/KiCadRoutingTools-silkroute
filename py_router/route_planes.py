@@ -2039,8 +2039,37 @@ def _geometric_plane_verification(
     return results
 
 
+def _plane_neck_floor(pcb_data, config=None, min_width=None):
+    """The narrowest width a plane-tap neck may deliver, as ``floor_on(net, layer)``.
+
+    SilkRoute #2898: the neck used a flat 0.1 mm -- below the 2-layer JLC fab
+    floor (0.127 mm) and blind to a net's ``.kicad_dru`` track_width min. It
+    now floors at the board's fab minimum (``_fab_track_floor``, as #176 does
+    for terminal necks) raised to the net's rule / board minimum through the
+    #530 ``config.track_floor`` (so ``--escalation fab`` still waives the rule
+    floors). The rule is resolved both unconditioned and on the segment's own
+    layer, as #2876 does for terminal necks. An explicit ``min_width`` keeps
+    the old fixed floor for callers that pass one."""
+    if min_width is not None:
+        return lambda net_id, layer: min_width
+    from single_ended_routing import _fab_track_floor
+    fab = _fab_track_floor(pcb_data)
+    tf = getattr(config, 'track_floor', None)
+    if tf is None:
+        return lambda net_id, layer: fab
+    cache = {}
+
+    def floor_on(net_id, layer):
+        key = (net_id, layer)
+        hit = cache.get(key)
+        if hit is None:
+            hit = cache[key] = max(tf(net_id, None, fab), tf(net_id, layer, fab))
+        return hit
+    return floor_on
+
+
 def _neck_plane_segments(all_new_segments, pcb_data, clearance, all_layers,
-                         min_width=0.1, net_clearances=None):
+                         min_width=None, net_clearances=None, config=None):
     """Neck plane tap segments so they clear foreign vias AND pads by the
     clearance KiCad will actually enforce for each pair: max(step clearance,
     tap net's class, foreign net's class, the foreign pad's resolved local
@@ -2055,14 +2084,16 @@ def _neck_plane_segments(all_new_segments, pcb_data, clearance, all_layers,
     landing next to a foreign GND pad). Narrowing a trace only ever REMOVES a
     clearance conflict, never creates one, so we shrink each tap segment to the
     widest value that still clears every nearby foreign via and pad, floored at
-    `min_width` (placement-limited residue stays as-is). This is the route_planes
-    side of the terminal-graze issue #157.
+    the fab / net-rule minimum (``_plane_neck_floor``, #2898; placement-limited
+    residue stays as-is). This is the route_planes side of the terminal-graze
+    issue #157.
     """
     import math
     from check_drc import segment_to_rect_distance, _into_pad_frame  # reuse exact DRC geometry
     vias = [(v.x, v.y, v.size / 2.0, v.net_id, v.layers) for v in pcb_data.vias]
     EPS = 1e-4  # stay just inside the rule
     _nc = net_clearances or {}
+    floor_on = _plane_neck_floor(pcb_data, config, min_width)
 
     def _pair_clearance(tap_nid, foreign_nid, pad=None):
         c = max(clearance, _nc.get(tap_nid, 0.0), _nc.get(foreign_nid, 0.0))
@@ -2130,7 +2161,7 @@ def _neck_plane_segments(all_new_segments, pcb_data, clearance, all_layers,
                 allowed = d - _cl - EPS  # d is already edge-to-edge from the pad
                 if allowed < new_half:
                     new_half = allowed
-        floor_half = min(base, min_width) / 2.0
+        floor_half = min(base, floor_on(nid, layer)) / 2.0
         new_half = max(new_half, floor_half)
         if new_half < half - 1e-9:
             seg['width'] = round(2.0 * new_half, 4)
@@ -2144,7 +2175,8 @@ def _finalize_plane_copper(all_new_segments, all_new_vias, pcb_data, clearance,
                            all_layers, track_width, grid_step, via_size,
                            via_drill, hole_to_hole_clearance,
                            net_clearances=None, strip_sink=None,
-                           same_net_pad_clearance=None):  # #581
+                           same_net_pad_clearance=None,  # #581
+                           config=None):  # #2898: rule track_width floor
     """Run the full pre-write cleanup pipeline on plane tap copper and return the
     resulting all_new_segments.
 
@@ -2176,7 +2208,7 @@ def _finalize_plane_copper(all_new_segments, all_new_vias, pcb_data, clearance,
 
     # 1. neck grazing taps (mutates all_new_segments in place)
     _neck_plane_segments(all_new_segments, pcb_data, clearance, all_layers,
-                         net_clearances=net_clearances)
+                         net_clearances=net_clearances, config=config)
 
     # 2. graze prune / nudge / dead-end sweep (returns a NEW list)
     if all_new_segments:
@@ -4032,7 +4064,8 @@ def create_plane(
         all_new_segments, all_new_vias, pcb_data, clearance, all_layers,
         track_width, grid_step, via_size, via_drill, hole_to_hole_clearance,
         net_clearances=net_clearances, strip_sink=_finalize_strips,
-        same_net_pad_clearance=same_net_pad_clearance)  # #581
+        same_net_pad_clearance=same_net_pad_clearance,  # #581
+        config=config)  # #2898
 
     # Route trace (#482): emit the finalized plane-tap tracks/vias, grouped by
     # net so each plane's taps land as one animation event, then write
