@@ -32,6 +32,10 @@ Usage:
         [--stub-width 0.15] [--clearance 0.2] [--stagger 0.5] [--retry] [-v]
 """
 
+#: #937 registry: which door(s) show this tool, and whether it changes
+#: the board. Read by krt_registry.py -- by AST, never imported.
+KRT_TOOL = {'scope': ['routing'], 'kind': 'actor'}
+
 import argparse
 import math
 import sys
