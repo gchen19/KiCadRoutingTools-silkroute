@@ -40,6 +40,11 @@ Two entry points, mirroring stitch_planes / negotiated_route:
 A board with no pours, or no stranded fine-pitch plane pads, is a clean no-op
 (returns empty), so wiring this into the pipeline stays regression-safe.
 """
+
+#: #937 registry: which door(s) show this tool, and whether it changes
+#: the board. Read by krt_registry.py -- by AST, never imported.
+KRT_TOOL = {'scope': ['routing', 'combined'], 'kind': 'actor'}
+
 import argparse
 import json
 import math

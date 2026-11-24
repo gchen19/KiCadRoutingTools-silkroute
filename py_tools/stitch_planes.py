@@ -19,6 +19,11 @@ Two entry points, mirroring negotiated_route:
   - `stitch_planes_to_file(in, out, ...)`  -- file-based; used by route.py --stitch-planes + the bench.
   - `stitch_planes_inplace(pcb_data, ...)` -- in-memory; returns the new vias/segments/zones for the GUI.
 """
+
+#: #937 registry: which door(s) show this tool, and whether it changes
+#: the board. Read by krt_registry.py -- by AST, never imported.
+KRT_TOOL = {'scope': ['routing', 'combined'], 'kind': 'actor'}
+
 import argparse
 import json
 import shutil
