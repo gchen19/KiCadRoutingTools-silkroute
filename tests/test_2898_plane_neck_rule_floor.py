@@ -1,15 +1,20 @@
-"""route_planes' plane-tap neck floors at the fab minimum raised to the net's
-design-rule track_width min (SilkRoute #2898).
+"""Plane-pad tap necks floor at the fab minimum raised to the net's design-rule
+track_width min (SilkRoute #2898), and they live in the route step (#2909).
 
-`_neck_plane_segments` necked a tap that grazes foreign copper down to a flat
-0.1 mm: below the 2-layer JLC fab floor (0.127 mm) and blind to a net's
-`.kicad_dru` `(constraint track_width (min ...))`, so a ruled plane net could
-ship KiCad track_width errors. It now floors at `_fab_track_floor` raised
-through the #530 `config.track_floor` (rule resolved unconditioned and on the
-segment's own layer, as #2876 does for terminal necks), and `create_plane`
-hands its rules-installed config to the finalize pass.
+#2898: route_planes' `_neck_plane_segments` necked a tap that grazes foreign
+copper down to a flat 0.1 mm -- below the 2-layer JLC fab floor (0.127 mm) and
+blind to a net's `.kicad_dru` `(constraint track_width (min ...))`.
+
+#2909: since the #562 bare-pour change `create_plane` draws no tap segments, so
+that neck (and the `cleanup_plane_taps_grazing` call beside it) only ever saw an
+empty list, and both were removed. A plane pad's tap is laid by the route step's
+pour-launch / in-run plane finalize and necked by `_neck_terminal_grazes`, so
+the #2898 floor cases are pinned there: the fab floor by layer count, raised by
+the #530 `config.track_floor` (rule resolved unconditioned AND on the segment's
+own layer, #2876), waived by `--escalation fab`, never widening a tap.
 """
 
+import inspect
 import os
 import sys
 import unittest
@@ -22,7 +27,8 @@ sys.path.insert(0, os.path.join(ROOT, 'py_tools'))
 
 import fab_tiers  # noqa: E402
 import route_planes  # noqa: E402
-from route_planes import _neck_plane_segments  # noqa: E402
+import single_ended_routing as ser  # noqa: E402
+from kicad_parser import Segment  # noqa: E402
 from routing_config import GridRouteConfig  # noqa: E402
 
 GND, SIG = 1, 2
@@ -52,102 +58,80 @@ def _config(rules):
     return cfg
 
 
-def _tap(width=0.4):
-    return {'start': (0.0, 0.0), 'end': (5.0, 0.0), 'width': width,
-            'layer': 'F.Cu', 'net_id': GND}
-
-
 def _board(n_copper=2):
-    # A fine-pitch foreign pad whose bottom edge sits 0.19 mm from the tap
-    # centreline: at clearance 0.15 the tap can only be 2*(0.19-0.15-1e-4)
-    # = 0.0798 wide, so every neck lands on its floor.
-    pad = SimpleNamespace(global_x=2.5, global_y=0.34, size_x=0.3, size_y=0.3,
-                          shape='rect', rect_rotation=0.0, layers=['F.Cu'],
-                          local_clearance=0.0)
     copper = ['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'] if n_copper == 4 else ['F.Cu', 'B.Cu']
-    return SimpleNamespace(pads_by_net={SIG: [pad]}, vias=[],
-                           board_info=SimpleNamespace(copper_layers=copper))
+    return SimpleNamespace(board_info=SimpleNamespace(copper_layers=copper))
 
 
-class _Board(unittest.TestCase):
+class _TapNeck(unittest.TestCase):
+    """A GND plane-pad tap whose terminal sits 0.19 mm (edge) from a foreign
+    fine-pitch pad: at clearance 0.15 it may only be 2*(0.19-0.15-1e-4) =
+    0.0798 wide, so every neck lands on its floor."""
+
     def setUp(self):
         self._prev = fab_tiers.get_escalation_policy()
         fab_tiers.set_escalation_policy('board')
+        self._pad, self._seg = ser._seg_foreign_pad_dist, ser._seg_foreign_seg_dist
+        ser._seg_foreign_pad_dist = lambda *a, **k: 0.19
+        ser._seg_foreign_seg_dist = lambda *a, **k: 1e9   # no foreign tracks/vias
 
     def tearDown(self):
+        ser._seg_foreign_pad_dist, ser._seg_foreign_seg_dist = self._pad, self._seg
         fab_tiers.set_escalation_policy(*self._prev)
 
-    def _neck(self, config, n_copper=2, **kw):
-        segs = [_tap()]
-        _neck_plane_segments(segs, _board(n_copper), 0.15, ['F.Cu', 'B.Cu'],
-                             config=config, **kw)
-        return segs[0]['width']
+    def _neck(self, rules=None, n_copper=2, width=0.4):
+        s = Segment(start_x=0.0, start_y=0.0, end_x=5.0, end_y=0.0,
+                    width=width, layer='F.Cu', net_id=GND)
+        ser._neck_terminal_grazes([s], [(0.0, 0.0)], _board(n_copper), GND,
+                                  _config(rules))
+        return s.width
 
 
-class TestPlaneNeckFloor(_Board):
-    def test_no_config_floors_at_two_layer_fab_minimum(self):
-        self.assertAlmostEqual(self._neck(None), 0.127)   # was 0.1
+class TestPlaneTapNeckFloor(_TapNeck):
+    def test_unruled_net_floors_at_two_layer_fab_minimum(self):
+        self.assertAlmostEqual(self._neck(), 0.127)          # #2898: was 0.1
 
     def test_four_layer_fab_minimum(self):
-        self.assertAlmostEqual(self._neck(None, n_copper=4), 0.0889)
-
-    def test_unruled_net_floors_at_fab(self):
-        self.assertAlmostEqual(self._neck(_config(None)), 0.127)
+        self.assertAlmostEqual(self._neck(n_copper=4), 0.0889)
 
     def test_rule_min_is_the_floor(self):
-        w = self._neck(_config(_Rules({(GND, None): RULE_MIN})))
-        self.assertAlmostEqual(w, RULE_MIN)               # was 0.1
+        self.assertAlmostEqual(self._neck(_Rules({(GND, None): RULE_MIN})), RULE_MIN)
 
     def test_layer_conditioned_rule_applies_on_its_layer(self):
-        self.assertAlmostEqual(self._neck(_config(_Rules({(GND, 'F.Cu'): 0.3}))), 0.3)
+        self.assertAlmostEqual(self._neck(_Rules({(GND, 'F.Cu'): 0.3})), 0.3)
 
     def test_rule_on_another_layer_does_not_apply(self):
-        self.assertAlmostEqual(self._neck(_config(_Rules({(GND, 'B.Cu'): 0.3}))), 0.127)
+        self.assertAlmostEqual(self._neck(_Rules({(GND, 'B.Cu'): 0.3})), 0.127)
 
     def test_foreign_net_rule_does_not_apply(self):
-        self.assertAlmostEqual(self._neck(_config(_Rules({(SIG, None): 0.3}))), 0.127)
+        self.assertAlmostEqual(self._neck(_Rules({(SIG, None): 0.3})), 0.127)
 
     def test_neck_never_widens_a_narrow_tap(self):
-        segs = [_tap(width=0.2)]
-        _neck_plane_segments(segs, _board(), 0.15, ['F.Cu'],
-                             config=_config(_Rules({(GND, None): RULE_MIN})))
-        self.assertAlmostEqual(segs[0]['width'], 0.2)
+        self.assertAlmostEqual(
+            self._neck(_Rules({(GND, None): RULE_MIN}), width=0.2), 0.2)
 
-    def test_explicit_min_width_keeps_fixed_floor(self):
-        self.assertAlmostEqual(self._neck(None, min_width=0.1), 0.1)
-
-
-class TestFabEscalationWaivesRule(unittest.TestCase):
     def test_fab_escalation_floors_at_fab_only(self):
-        prev = fab_tiers.get_escalation_policy()
         fab_tiers.set_escalation_policy('fab')
-        try:
-            segs = [_tap()]
-            _neck_plane_segments(segs, _board(), 0.15, ['F.Cu'],
-                                 config=_config(_Rules({(GND, None): RULE_MIN})))
-            self.assertAlmostEqual(segs[0]['width'], 0.127)
-        finally:
-            fab_tiers.set_escalation_policy(*prev)
+        self.assertAlmostEqual(self._neck(_Rules({(GND, None): RULE_MIN})), 0.127)
 
 
-class TestFinalizePassesConfig(unittest.TestCase):
-    def test_finalize_hands_config_to_the_neck(self):
-        seen = {}
-        orig = route_planes._neck_plane_segments
+class TestPlaneFinalizeDrawsNoTaps(unittest.TestCase):
+    """#2909: the dead tap neck / graze prune are gone from the plane finalize.
+    If tap drawing comes back to create_plane, these go red, as a prompt to
+    neck the new taps at the rule floor (above) rather than ship them raw."""
 
-        def spy(*a, **k):
-            seen.update(k)
-            raise RuntimeError('stop')
-        route_planes._neck_plane_segments = spy
-        try:
-            cfg = _config(None)
-            with self.assertRaises(RuntimeError):
-                route_planes._finalize_plane_copper(
-                    [], [], SimpleNamespace(vias=[], pads_by_net={}, segments=[]),
-                    0.15, ['F.Cu'], 0.4, 0.1, 0.6, 0.3, 0.25, config=cfg)
-            self.assertIs(seen.get('config'), cfg)
-        finally:
-            route_planes._neck_plane_segments = orig
+    def test_dead_plane_tap_neck_is_removed(self):
+        self.assertFalse(hasattr(route_planes, '_neck_plane_segments'))
+        self.assertFalse(hasattr(route_planes, '_plane_neck_floor'))
+        src = inspect.getsource(route_planes._finalize_plane_copper)
+        self.assertNotIn('cleanup_plane_taps_grazing(', src)
+
+    def test_create_plane_only_ever_extends_an_empty_tap_list(self):
+        src = inspect.getsource(route_planes.create_plane)
+        # the one writer of the tap list, fed by a per-net list nothing appends to
+        self.assertEqual(src.count('all_new_segments.extend('), 1)
+        self.assertEqual(src.count('all_new_segments.append('), 0)
+        self.assertEqual(src.count('new_segments.append('), 0)
 
 
 if __name__ == '__main__':

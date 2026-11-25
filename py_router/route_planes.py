@@ -2039,145 +2039,10 @@ def _geometric_plane_verification(
     return results
 
 
-def _plane_neck_floor(pcb_data, config=None, min_width=None):
-    """The narrowest width a plane-tap neck may deliver, as ``floor_on(net, layer)``.
-
-    SilkRoute #2898: the neck used a flat 0.1 mm -- below the 2-layer JLC fab
-    floor (0.127 mm) and blind to a net's ``.kicad_dru`` track_width min. It
-    now floors at the board's fab minimum (``_fab_track_floor``, as #176 does
-    for terminal necks) raised to the net's rule / board minimum through the
-    #530 ``config.track_floor`` (so ``--escalation fab`` still waives the rule
-    floors). The rule is resolved both unconditioned and on the segment's own
-    layer, as #2876 does for terminal necks. An explicit ``min_width`` keeps
-    the old fixed floor for callers that pass one."""
-    if min_width is not None:
-        return lambda net_id, layer: min_width
-    from single_ended_routing import _fab_track_floor
-    fab = _fab_track_floor(pcb_data)
-    tf = getattr(config, 'track_floor', None)
-    if tf is None:
-        return lambda net_id, layer: fab
-    cache = {}
-
-    def floor_on(net_id, layer):
-        key = (net_id, layer)
-        hit = cache.get(key)
-        if hit is None:
-            hit = cache[key] = max(tf(net_id, None, fab), tf(net_id, layer, fab))
-        return hit
-    return floor_on
-
-
-def _neck_plane_segments(all_new_segments, pcb_data, clearance, all_layers,
-                         min_width=None, net_clearances=None, config=None):
-    """Neck plane tap segments so they clear foreign vias AND pads by the
-    clearance KiCad will actually enforce for each pair: max(step clearance,
-    tap net's class, foreign net's class, the foreign pad's resolved local
-    override #326). A flat `clearance` under-necked against a pad with a
-    larger local_clearance or (no-ceiling mode) a looser foreign class, so
-    the neck survived our grading but KiCad flagged the graze.
-
-    The tap router (route_via_to_pad) exempts its source/target cells from the
-    obstacle map and appends an un-obstacle-checked stub to the pad centre, so a
-    full-width tap can graze foreign copper that sits inside the keep-out near its
-    target pad (e.g. a GND pad placed ~0.4mm from a signal via, or a power tap
-    landing next to a foreign GND pad). Narrowing a trace only ever REMOVES a
-    clearance conflict, never creates one, so we shrink each tap segment to the
-    widest value that still clears every nearby foreign via and pad, floored at
-    the fab / net-rule minimum (``_plane_neck_floor``, #2898; placement-limited
-    residue stays as-is). This is the route_planes side of the terminal-graze
-    issue #157.
-    """
-    import math
-    from check_drc import segment_to_rect_distance, _into_pad_frame  # reuse exact DRC geometry
-    vias = [(v.x, v.y, v.size / 2.0, v.net_id, v.layers) for v in pcb_data.vias]
-    EPS = 1e-4  # stay just inside the rule
-    _nc = net_clearances or {}
-    floor_on = _plane_neck_floor(pcb_data, config, min_width)
-
-    def _pair_clearance(tap_nid, foreign_nid, pad=None):
-        c = max(clearance, _nc.get(tap_nid, 0.0), _nc.get(foreign_nid, 0.0))
-        if pad is not None and getattr(pad, 'local_clearance', 0):
-            c = max(c, pad.local_clearance)
-        return c
-
-    def pad_on_layer(pad, layer):
-        return '*.Cu' in pad.layers or layer in pad.layers
-
-    def pad_corner_radius(pad):
-        if pad.shape in ('circle', 'oval'):
-            return min(pad.size_x, pad.size_y) / 2
-        if pad.shape == 'roundrect':
-            return getattr(pad, 'roundrect_rratio', 0.25) * min(pad.size_x, pad.size_y)
-        return 0.0
-
-    necked = 0
-    for seg in all_new_segments:
-        x0, y0 = seg['start']; x1, y1 = seg['end']
-        base = seg['width']; layer = seg['layer']; nid = seg['net_id']
-        half = base / 2.0
-        new_half = half
-        dx = x1 - x0; dy = y1 - y0; L2 = dx * dx + dy * dy
-        minx, maxx = min(x0, x1), max(x0, x1)
-        miny, maxy = min(y0, y1), max(y0, y1)
-        # foreign vias
-        for vx, vy, vr, vnid, vlayers in vias:
-            if vnid == nid:
-                continue
-            if not (('F.Cu' in vlayers and 'B.Cu' in vlayers) or layer in vlayers):
-                continue
-            _cl = _pair_clearance(nid, vnid)
-            margin = half + vr + _cl
-            if vx < minx - margin or vx > maxx + margin or vy < miny - margin or vy > maxy + margin:
-                continue
-            t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((vx - x0) * dx + (vy - y0) * dy) / L2))
-            d = math.hypot(vx - (x0 + t * dx), vy - (y0 + t * dy))
-            allowed = d - vr - _cl - EPS
-            if allowed < new_half:
-                new_half = allowed
-        # foreign pads on this layer (edge-to-edge distance via the DRC geometry)
-        for pnid, pads in pcb_data.pads_by_net.items():
-            if pnid == nid:
-                continue
-            for pad in pads:
-                if not pad_on_layer(pad, layer):
-                    continue
-                _cl = _pair_clearance(nid, pnid, pad)
-                pext = max(pad.size_x, pad.size_y) / 2.0
-                margin = half + pext + _cl
-                if pad.global_x < minx - margin or pad.global_x > maxx + margin or \
-                   pad.global_y < miny - margin or pad.global_y > maxy + margin:
-                    continue
-                sx0, sy0, ex0, ey0 = x0, y0, x1, y1
-                if pad.rect_rotation:
-                    rad = math.radians(pad.rect_rotation)
-                    cr, sr = math.cos(rad), math.sin(rad)
-                    sx0, sy0 = _into_pad_frame(sx0, sy0, pad, cr, sr)
-                    ex0, ey0 = _into_pad_frame(ex0, ey0, pad, cr, sr)
-                d, _ = segment_to_rect_distance(sx0, sy0, ex0, ey0,
-                                                pad.global_x, pad.global_y,
-                                                pad.size_x / 2, pad.size_y / 2,
-                                                pad_corner_radius(pad))
-                allowed = d - _cl - EPS  # d is already edge-to-edge from the pad
-                if allowed < new_half:
-                    new_half = allowed
-        floor_half = min(base, floor_on(nid, layer)) / 2.0
-        new_half = max(new_half, floor_half)
-        if new_half < half - 1e-9:
-            seg['width'] = round(2.0 * new_half, 4)
-            necked += 1
-    if necked:
-        print(f"  Necked {necked} plane tap segment(s) to clear foreign vias/pads")
-    return necked
-
-
 def _finalize_plane_copper(all_new_segments, all_new_vias, pcb_data, clearance,
                            all_layers, track_width, grid_step, via_size,
-                           via_drill, hole_to_hole_clearance,
-                           net_clearances=None, strip_sink=None,
-                           same_net_pad_clearance=None,  # #581
-                           config=None):  # #2898: rule track_width floor
-    """Run the full pre-write cleanup pipeline on plane tap copper and return the
+                           via_drill, hole_to_hole_clearance):
+    """Run the full pre-write cleanup pipeline on plane copper and return the
     resulting all_new_segments.
 
     This is the copper-finalizing half of the plane write path, factored out so
@@ -2186,56 +2051,34 @@ def _finalize_plane_copper(all_new_segments, all_new_vias, pcb_data, clearance,
     emit the SAME copper -- the CLI and GUI front-ends must produce identical
     output for identical inputs. The steps, in order:
 
-      1. Neck tap segments grazing foreign vias/pads near their target pads
-         (the tap router exempts source/target cells, #157).
-      2. Graze prune / re-bend / dead-end sweep: drop a redundant grazing tap or
-         re-bend a load-bearing one around the pad, then trim orphans (#224).
-      3. Close soft joints: bridge 10-100um same-net endpoint gaps left by tap
-         snaps / piece-level restore drops (#334) -- MUST be last, since it needs
-         the finalized endpoint picture (steps 1-2 trim copper an early call
-         would misread as extra endpoints).
+      0. Merge same-net vias closer than hole-to-hole (stitch vias).
+      1. Close soft joints: bridge 10-100um same-net endpoint gaps left by
+         piece-level restore drops (#334).
+
+    SilkRoute #2909: since the #562 bare-pour change the plane step draws NO
+    tap segments (every pad that needs a tap is deferred to the route step,
+    whose pour-launch and in-run plane finalize lay the taps), so
+    ``all_new_segments`` always arrives here empty. The tap neck
+    (``_neck_plane_segments``) and the graze prune / re-bend / dead-end sweep
+    (``cleanup_plane_taps_grazing``) that used to run on it were dead and are
+    gone. Plane-pad tap copper is necked where it is drawn now:
+    ``_neck_terminal_grazes`` (floored at the fab minimum raised to the net's
+    rule min on the segment's layer, #176/#2876), ``prune_grazing_segments``
+    (#2876) and ``neck_wide_segments_grazing_pads`` (#2860); repair_planes
+    still runs ``cleanup_plane_taps_grazing`` on its own repair taps. If tap
+    drawing ever returns to this step it must neck its taps the same way.
 
     Returns the (possibly replaced) all_new_segments list; the caller must
     rebind its own reference to it.
     """
     # 0. reuse same-net vias that violate hole-to-hole (two independently-placed
-    #    plane taps landing a grid cell apart -> overlapping drills). MUST run before
-    #    the graze/soft-joint passes so they see the merged via set + reconnected
-    #    segment endpoints.
+    #    vias landing a grid cell apart -> overlapping drills). MUST run before
+    #    the soft-joint pass so it sees the merged via set.
     from pcb_modification import merge_close_same_net_vias
     merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
                               hole_to_hole_clearance)
 
-    # 1. neck grazing taps (mutates all_new_segments in place)
-    _neck_plane_segments(all_new_segments, pcb_data, clearance, all_layers,
-                         net_clearances=net_clearances, config=config)
-
-    # 2. graze prune / nudge / dead-end sweep (returns a NEW list)
-    if all_new_segments:
-        from pcb_modification import cleanup_plane_taps_grazing
-        scope = {s['net_id'] for s in all_new_segments}
-        (all_new_segments, gz_rm, gz_nudge, gz_swept,
-         gz_input_strips) = cleanup_plane_taps_grazing(
-            pcb_data, all_new_segments, scope, clearance=clearance,
-            max_shift=grid_step / 2, all_new_vias=all_new_vias,
-            hole_to_hole=hole_to_hole_clearance,
-            same_net_pad_clearance=(same_net_pad_clearance
-                                    if same_net_pad_clearance is not None
-                                    else -1.0))  # #581
-        if gz_rm:
-            print(f"  Graze prune: removed {gz_rm} grazing tap segment(s)")
-        if gz_nudge:
-            print(f"  Graze nudge: re-bent grazing tap jog(s) on {gz_nudge} net(s)")
-        if gz_swept:
-            print(f"  Dead-end sweep: trimmed {gz_swept} orphaned tap segment(s)")
-        # #508 finding 2: INPUT copper the passes deleted from pcb_data must
-        # reach the writer/applier strip channel or the output re-emits it.
-        if gz_input_strips and strip_sink is not None:
-            strip_sink.extend(gz_input_strips)
-            print(f"  Graze/sweep passes removed {len(gz_input_strips)} "
-                  f"input-board segment(s); forwarded to the strip channel")
-
-    # 3. close soft joints (#334) -- last, appends bridges (from_restore=True)
+    # 1. close soft joints (#334) -- last, appends bridges (from_restore=True)
     try:
         from pcb_modification import close_soft_joints
         bridge_results = []
@@ -4050,22 +3893,23 @@ def create_plane(
     print_via_in_pad_note(all_new_vias, pcb_data.pads_by_net,
                           context="plane stitching vias")
 
-    # Finalize plane tap copper ONCE, before the write/dry-run split, so the
-    # GUI (dry_run=True, return_results) and the CLI (writes the file) emit
-    # identical copper for identical inputs: neck grazes -> graze prune /
-    # dead-end sweep -> close soft joints (#334 + follow-up). Previously this
-    # lived inside _write_plane_output (then _write_output_and_reroute) and the GUI path never ran it.
+    # Finalize plane copper ONCE, before the write/dry-run split, so the GUI
+    # (dry_run=True, return_results) and the CLI (writes the file) emit
+    # identical copper for identical inputs: same-net via merge -> close soft
+    # joints (#334 + follow-up). Previously this lived inside
+    # _write_plane_output (then _write_output_and_reroute) and the GUI path
+    # never ran it. The tap neck / graze prune that used to run here is gone:
+    # this step draws no taps since #562 (SilkRoute #2909).
     if progress_callback:
-        progress_callback(0, 0, "Cleaning up plane tap copper...")
-    # #508 finding 2: input-board copper the finalize passes delete from
-    # pcb_data; must reach the CLI writer's strip channel / GUI applier.
+        progress_callback(0, 0, "Cleaning up plane copper...")
+    # #508 finding 2: input-board copper a finalize pass deletes from pcb_data
+    # must reach the CLI writer's strip channel / GUI applier. Since #2909 no
+    # finalize pass deletes input copper, so this stays empty; the channel is
+    # kept because the writer and the reconnect seed read it.
     _finalize_strips: list = []
     all_new_segments = _finalize_plane_copper(
         all_new_segments, all_new_vias, pcb_data, clearance, all_layers,
-        track_width, grid_step, via_size, via_drill, hole_to_hole_clearance,
-        net_clearances=net_clearances, strip_sink=_finalize_strips,
-        same_net_pad_clearance=same_net_pad_clearance,  # #581
-        config=config)  # #2898
+        track_width, grid_step, via_size, via_drill, hole_to_hole_clearance)
 
     # Route trace (#482): emit the finalized plane-tap tracks/vias, grouped by
     # net so each plane's taps land as one animation event, then write
