@@ -168,8 +168,8 @@ class ZoneFillModel:
         # max(zone clearance, THIS zone's net class) -- the zone's own side of
         # every pair, so each loop below only has to add the foreign side.
         # Each loop raises it per-object to KiCad's real pairwise rule
-        # (#483 item 5 / audit H2), mirroring _neck_plane_segments'
-        # _pair_clearance: max(zc, class(zone net), class(foreign net),
+        # (#483 item 5 / audit H2), mirroring the old plane-tap neck's
+        # _pair_clearance (removed, #2909): max(zc, class(zone net), class(foreign net),
         # pad override). Two live per-object terms:
         #   - pad local override (#326): a 0.8mm fiducial keep-clear stamped
         #     at a flat 0.2 zc over-credits fill the refill carves away.

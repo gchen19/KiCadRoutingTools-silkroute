@@ -158,8 +158,20 @@ a layer-conditioned rule never raised it), the graze-prune soft-joint neck in
 floor at all). The three graze rescues floor at `config.track_floor(net,
 layer, fab)` (so `--escalation fab` still waives board floors, as #530
 intends); the design neck-down floors at the rule min always, like #2860
-(`tests/test_2876_neck_passes_respect_rule_floor.py`). route_planes'
-`_neck_plane_segments` has no rules object and is unchanged.
+(`tests/test_2876_neck_passes_respect_rule_floor.py`).
+
+**route_planes no longer necks or graze-prunes tap copper (SilkRoute #2909).**
+Since the #562 bare-pour change `create_plane` draws no tap segments -- every
+pad that needs a tap is deferred to the route step's pour-launch and in-run
+plane finalize -- so `_finalize_plane_copper`'s tap neck
+(`_neck_plane_segments`, floored at the fab/rule min by #2898) and its
+`cleanup_plane_taps_grazing` call only ever saw an empty list. Both are gone;
+the finalize keeps the same-net via merge and the soft-joint close. The tap
+copper the route step lays is necked by `_neck_terminal_grazes`,
+`prune_grazing_segments` and `neck_wide_segments_grazing_pads`, all floored at
+the net's rule min (#2860/#2876); `tests/test_2898_plane_neck_rule_floor.py`
+now pins that floor on the terminal neck and that the plane finalize draws and
+necks nothing. repair_planes keeps its own `cleanup_plane_taps_grazing` call.
 
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
