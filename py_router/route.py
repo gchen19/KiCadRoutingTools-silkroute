@@ -4782,6 +4782,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                   f"KICAD_FINALIZE_ONLY=1 + --skip-routing)")
         except Exception as _e9c:
             print(f"  (pre-finalize checkpoint failed: {_e9c})")
+    # SilkRoute #2566 follow-up: the plane finalize is the longest late
+    # phase on a plane-heavy board (repair_planes' pad repair and its nested
+    # sub-runs), and it polled nothing -- a stop that landed here was ignored
+    # until the caller killed the run at its deadline. Check at its boundary,
+    # and thread the stop into every leg below.
+    if final_reconcile:
+        _ckpt_stop = late_checkpoint_stop(_ckpt_stop, "the plane finalize")
     if (final_reconcile and (not skip_routing or _fin_only)
             and not _ckpt_stop
             and (output_file or return_results)
@@ -4974,7 +4981,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         # traveled priced-up layers for free).
                         layer_costs=list(config.layer_costs or []) or None,
                         pcb_data=pcb_data, return_results=True,
-                        progress_callback=_pcb9)
+                        progress_callback=_pcb9,
+                        cancel_check=stop_aware_cancel(cancel_check))
                     _cursid9 = {id(s) for s in pcb_data.segments}
                     _curvid9 = {id(v) for v in pcb_data.vias}
                     _new_s9 = [s for s in pcb_data.segments
@@ -5056,10 +5064,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         # the exact defect that commit set out to close.
                         layer_costs=list(config.layer_costs or []) or None,
                         pcb_data=_live9,
-                        progress_callback=_pcb9)
+                        progress_callback=_pcb9,
+                        cancel_check=stop_aware_cancel(cancel_check))
                 print(f"  [finalize timing] engine leg: "
                       f"{_time9.time() - _t9:.1f}s")
-                if not _gui9:
+                _ckpt_stop = late_checkpoint_stop(
+                    _ckpt_stop, "the plane finalize's cleanup and oracle legs")
+                if not _gui9 and (not _ckpt_stop or env_knobs.STOP_CLEANUP):
                     _t9 = _time9.time()
                     from pcb_modification import clean_plane_copper
                     _cs, _cr = clean_plane_copper(
@@ -5086,7 +5097,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # (staging from it measured GUI DRC 431 vs CLI 0).
             _orc_file9 = None
             _orc_tmp9 = []
-            if _zpairs_all and not _gui9:
+            # A stop that landed during (or before) the legs above skips the
+            # oracle leg outright: it shells out to kicad-cli for the exact
+            # fill and can run for minutes, past any stop grace.
+            _ckpt_stop = late_checkpoint_stop(
+                _ckpt_stop, "the plane finalize's oracle leg")
+            if _ckpt_stop:
+                pass
+            elif _zpairs_all and not _gui9:
                 _orc_file9 = output_file
             elif _zpairs_all and _gui9 and stage_board_fn is not None:
                 try:
@@ -5119,7 +5137,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     print(f"  Plane finalize (GUI): could not stage a board "
                           f"for the oracle leg ({_e9}); deferring to apply")
                     _orc_file9 = None
-            if _zpairs_all and _gui9 and _orc_file9 is None:
+            if (_zpairs_all and _gui9 and _orc_file9 is None
+                    and not _ckpt_stop):
                 # FALLBACK only (no stage_board_fn, or staging failed): post
                 # the net list + engine-resolved params and let the applier
                 # run the staged-save oracle after the copper lands (the
@@ -5250,7 +5269,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     track_via_clearance=defaults.PLANE_TRACK_VIA_CLEARANCE,
                     hole_to_hole_clearance=config.hole_to_hole_clearance,
                     progress_callback=_opc9,
-                    cancel_check=cancel_check,
+                    cancel_check=stop_aware_cancel(cancel_check),
                     project_from=input_file)
                 print(f"  [finalize timing] oracle leg: "
                       f"{_time9.time() - _t9:.1f}s")

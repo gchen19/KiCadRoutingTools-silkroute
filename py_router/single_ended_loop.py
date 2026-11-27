@@ -603,8 +603,15 @@ def route_single_ended_nets(
             state.checkpoint_stop = True
             break
         if _stop_file and os.path.exists(_stop_file):
-            print(f"\nCHECKPOINT STOP (KICAD_STOP_FILE): {_stop_file} exists; "
-                  f"writing partial board")
+            # Inside the plane finalize's nested sub-runs (repair_planes'
+            # pad repair / reconnect), say so: callers parse the FIRST
+            # checkpoint line, and the bare form reads as a main-pass stop
+            # (SilkRoute #2566 follow-up).
+            from route_summary import FINALIZE_DEPTH as _fd_ckpt
+            _where = (" before the plane finalize's next net;"
+                      if _fd_ckpt[0] > 0 else ";")
+            print(f"\nCHECKPOINT STOP (KICAD_STOP_FILE): {_stop_file} "
+                  f"exists{_where} writing partial board")
             state.checkpoint_stop = True
             break
         if user_quit:
