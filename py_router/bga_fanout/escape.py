@@ -12,6 +12,20 @@ from bga_fanout.types import Channel, BGAGrid, DiffPairPads
 from bga_fanout.grid import is_edge_pad
 
 
+def _q(v: float) -> float:
+    """A geometric distance quantised to 1 nm, for TIE-BREAKING only.
+
+    A ball in the middle column is exactly as far from the left edge as
+    from the right, and every ball sits exactly half-way between the
+    channel above and the channel below. In floats those ties are broken by
+    the last ULP of absolute board coordinates, so the same array escaped
+    differently when the whole board moved 0.2 mm (SilkRoute #3016).
+    Rounding to 1 nm makes a real tie an exact tie, which the stable sort
+    / min() then breaks by the fixed option order -- the same anywhere on
+    the board."""
+    return round(v, 6)
+
+
 def preferred_escape_dirs(pcb_data, footprint) -> Dict[Tuple[float, float], str]:
     """Per-pad preferred escape direction: toward the net's nearest same-net
     pad OFF this footprint (the side the net must ultimately go). A stub
@@ -104,10 +118,10 @@ def find_escape_channel(pad_x: float, pad_y: float,
     if is_edge:
         return None, edge_dir
 
-    dist_left = pad_x - grid.min_x
-    dist_right = grid.max_x - pad_x
-    dist_up = pad_y - grid.min_y
-    dist_down = grid.max_y - pad_y
+    dist_left = _q(pad_x - grid.min_x)
+    dist_right = _q(grid.max_x - pad_x)
+    dist_up = _q(pad_y - grid.min_y)
+    dist_down = _q(grid.max_y - pad_y)
 
     # Build list of (distance, direction, orientation) options
     options = [
@@ -132,12 +146,12 @@ def find_escape_channel(pad_x: float, pad_y: float,
         if orientation == 'horizontal':
             h_channels = [c for c in channels if c.orientation == 'horizontal']
             if h_channels:
-                best = min(h_channels, key=lambda c: abs(c.position - pad_y))
+                best = min(h_channels, key=lambda c: _q(abs(c.position - pad_y)))
                 return best, escape_dir
         else:  # vertical
             v_channels = [c for c in channels if c.orientation == 'vertical']
             if v_channels:
-                best = min(v_channels, key=lambda c: abs(c.position - pad_x))
+                best = min(v_channels, key=lambda c: _q(abs(c.position - pad_x)))
                 return best, escape_dir
 
     # Fallback: return closest edge direction even without channel

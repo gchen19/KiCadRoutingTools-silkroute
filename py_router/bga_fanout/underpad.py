@@ -71,6 +71,22 @@ def _pad_extent(pad):
 _STEPS = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
 
 
+def _lat(d, res):
+    """An offset `d` from the lattice origin, in cells, rounded to 1e-6 cell.
+
+    A ball centre sits EXACTLY on a lattice point: the window starts at
+    grid.min_x - margin, and both the margin and the half-pitch are whole
+    multiples of res = pitch/32. Unrounded, `(x - x0) / res` comes out as
+    31.999999999999996 or 32.000000000000004 depending on the last ULP of
+    the ABSOLUTE coordinates, so int() put the ball in a different cell and
+    the disk / capsule rasters shifted by one cell when the whole board was
+    moved 0.2 mm -- 55 against 48 escapes on one TFBGA-216 (SilkRoute
+    #3016). Rounding makes the lattice position a function of the geometry
+    relative to the array alone. 1e-6 cell is far below anything physical
+    (25 pm at 0.8 mm pitch) and far above the float noise (~1e-12 cell)."""
+    return round(d / res, 6)
+
+
 class _Occ:
     """Layered occupancy grid over the BGA escape region.
 
@@ -85,8 +101,8 @@ class _Occ:
         self.res = res
         self.layers = layers
         self.nl = len(layers)
-        self.nx = int((self.x1 - self.x0) / res) + 2
-        self.ny = int((self.y1 - self.y0) / res) + 2
+        self.nx = int(_lat(self.x1 - self.x0, res)) + 2
+        self.ny = int(_lat(self.y1 - self.y0, res)) + 2
         self.grid = [bytearray(self.nx * self.ny) for _ in range(self.nl)]
         # Soft keep-outs (movable passives' pads, #278): running here is legal
         # but leaves a PAD-SEGMENT graze the cap-placement step may be unable
@@ -104,7 +120,7 @@ class _Occ:
         self._disk_memo = {}       # #864: see disk_cells
 
     def cell(self, x, y):
-        return (int((x - self.x0) / self.res), int((y - self.y0) / self.res))
+        return (int(_lat(x - self.x0, self.res)), int(_lat(y - self.y0, self.res)))
 
     def xy(self, ix, iy):
         return (self.x0 + ix * self.res, self.y0 + iy * self.res)
@@ -119,8 +135,8 @@ class _Occ:
         flip a boundary cell), but computed with one sqrt per column instead
         of float math per cell. The 28.6M-yield _disk generator was 42% of a
         BGA fanout profile; the block_* writers blit these spans instead."""
-        fx = (x - self.x0) / self.res
-        fy = (y - self.y0) / self.res
+        fx = _lat(x - self.x0, self.res)
+        fy = _lat(y - self.y0, self.res)
         cx, cy = int(fx), int(fy)
         rc = int(r / self.res) + 2
         thr = (r / self.res) ** 2
@@ -243,10 +259,10 @@ class _Occ:
         """
         res = self.res
         inv = 1.0 / res
-        fx0 = (p[0] - self.x0) * inv
-        fy0 = (p[1] - self.y0) * inv
-        fx1 = (q[0] - self.x0) * inv
-        fy1 = (q[1] - self.y0) * inv
+        fx0 = _lat(p[0] - self.x0, res)
+        fy0 = _lat(p[1] - self.y0, res)
+        fx1 = _lat(q[0] - self.x0, res)
+        fy1 = _lat(q[1] - self.y0, res)
         R = r * inv
         thr = R * R
         lo_x = fx0 if fx0 < fx1 else fx1
