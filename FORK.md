@@ -173,6 +173,21 @@ the net's rule min (#2860/#2876); `tests/test_2898_plane_neck_rule_floor.py`
 now pins that floor on the terminal neck and that the plane finalize draws and
 necks nothing. repair_planes keeps its own `cleanup_plane_taps_grazing` call.
 
+**The BGA channel engine keeps --clearance to its own balls (SilkRoute #3024).**
+The channel engine's pad guards (#123) checked only other components' pads.
+On a 0.8 mm pitch, 0.5 mm-ball array at 0.2 / 0.15 there is no room for a
+channel run between two ball rows (0.3 mm gap, 0.5 mm needed), yet the engine
+laid them on the balls' own layer about 0.05 mm from the balls and counted
+them as escaped. The #288 (channel vs under-pad) and #129 (escape priority)
+comparisons read those counts, so on SilkRoute's fixture a a grazing channel
+result beat a clean under-pad one: 26 of 35 escapes shipped instead of 33.
+`bga_fanout/own_ball_clearance.py` now grades every written track against the
+BGA's own other-net balls with check_drc's exact pad-segment geometry and
+drops a grazing route (its tracks and via-in-pad, a diff pair together), so
+the comparisons count only escapes that pass clearance. SilkRoute's default
+fixture boards fan to identical copper on both pins
+(`tests/test_3024_channel_own_ball_clearance.py`).
+
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
 `bench/`) stays as history. Its capabilities were either shipped upstream in

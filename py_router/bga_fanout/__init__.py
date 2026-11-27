@@ -3800,6 +3800,25 @@ def _generate_bga_fanout_core(footprint: Footprint,
         print(f"  WARNING: dropped {len(esc_dropped)} ball(s) that cannot escape "
               f"the BGA zone without grazing a foreign pad (issue #123): {esc_dropped}")
 
+    # The BGA's OWN other-net balls (SilkRoute #3024). The guards above see
+    # only other components' pads, so a channel run between two ball rows
+    # that has no room for track + 2 x clearance (0.8 mm pitch, 0.5 mm balls,
+    # 0.2/0.15) shipped about 0.05 mm from the balls and still counted as
+    # escaped -- which let a grazing channel result beat a clean under-pad one
+    # in the #288 / #129 comparisons. Drop those routes so the counts those
+    # comparisons read are counts of escapes that pass clearance.
+    from bga_fanout.own_ball_clearance import drop_routes_grazing_own_balls
+    _own_labels, _own_lost = drop_routes_grazing_own_balls(
+        best_routes, tracks, vias_to_add, list(footprint.pads), clearance,
+        list(layers), esc_net_name)
+    if _own_labels:
+        for nm in _own_lost:
+            if nm not in failed_nets:
+                failed_nets.append(nm)
+        print(f"  WARNING: dropped {len(_own_labels)} escape(s) whose copper "
+              f"runs within --clearance {clearance}mm of another ball of this "
+              f"BGA (SilkRoute #3024): {', '.join(_own_labels)}")
+
     # Via-barrel vs foreign-track clearance (issue #123). A fanout via is a
     # through-hole spanning every copper layer, so the track-vs-track layer
     # assignment can't keep it clear of another net's escape track on an inner
