@@ -6656,6 +6656,11 @@ For differential pair routing, use route_diff.py:
     # Router algorithm parameters
     parser.add_argument("--grid-step", type=float, default=defaults.GRID_STEP,
                         help=f"Grid resolution in mm (default: {defaults.GRID_STEP})")
+    parser.add_argument("--soft-costs", metavar="JSON", default=None,
+                        help="Soft-cost regions (corridors cheap for their own nets, "
+                             "soft keep-outs) folded into the routing cost like the "
+                             "global plan's reservations; format in py_router/intent_costs.py "
+                             "(SilkRoute #220)")
     parser.add_argument("--via-cost", type=int, default=defaults.VIA_COST,
                         help=f"Penalty for placing a via, in 0.1mm grid steps (default: {defaults.VIA_COST} = 5mm of path; mm-equivalent at any --grid-step)")
     parser.add_argument("--via-proximity-cost", type=int, default=defaults.VIA_PROXIMITY_COST,
@@ -7277,6 +7282,9 @@ For differential pair routing, use route_diff.py:
     # was OMITTED the classes are honored in full (each net routes at its own class),
     # and the writeback preserves them. --net-clearances <json> overrides with
     # explicit per-net values, used as-is.
+    if args.soft_costs:                      # SilkRoute #220
+        from intent_costs import load as _load_soft_costs
+        _load_soft_costs(args.soft_costs, pcb_data)
     _net_clearances_map = None
     if args.net_clearances:
         with open(args.net_clearances, encoding="utf-8") as _f:

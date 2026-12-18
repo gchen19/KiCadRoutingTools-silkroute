@@ -4252,12 +4252,15 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     the #536 "is it worth it on OUR output" instrument. Soft costs are
     deliberately not consulted (the router's corridors are a routing-time
     concept); callers gate this to the final chain step -- see
-    cleanup_pipeline.
+    cleanup_pipeline. The one exception is an external --soft-costs region
+    (SilkRoute #220): a connector may not cross one that charges its net, so
+    a detour the router made around a user's corridor or keep-out survives.
 
     Returns (changed_count, nets_changed, original_segments_to_remove,
     added_segments, stats)."""
     from collections import defaultdict
     from check_connected import check_net_connectivity
+    from intent_costs import segment_charged as _intent_charged
     from geometry_utils import segment_to_segment_closest_points, segments_intersect
     from single_ended_routing import (_seg_foreign_pad_dist, _seg_foreign_seg_dist,
                                       _seg_foreign_via_dist, _seg_foreign_hole_dist)
@@ -4452,7 +4455,9 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
         ok = (d >= eff + w / 2.0 - 1e-4 and
               hd >= npth_clr + w / 2.0 - 1e-4 and
               edge_clears(x1, y1, x2, y2, w) and
-              keepout_clears(x1, y1, x2, y2, layer, w))
+              keepout_clears(x1, y1, x2, y2, layer, w) and
+              # SilkRoute #220: never straighten back through an intent region
+              not _intent_charged(net_id, layer, x1, y1, x2, y2))
         if _665trace and ok:
             # #665 forensics: re-check the pad distance with a FRESH pad
             # array (cache detached); a disagreement = a stale/poisoned

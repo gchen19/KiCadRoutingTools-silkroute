@@ -69,6 +69,7 @@ import numpy as np
 
 import env_knobs
 from bresenham_utils import walk_line
+from intent_costs import add_intent_source  # SilkRoute #220
 
 
 def global_plan_knobs() -> dict:
@@ -1216,6 +1217,9 @@ def add_plan_source(ghosts, config, net_id, routed_net_ids):
     actual vacated corridor outranks the prediction, and sum mode would
     double-charge). Returns the input unchanged when the plan is off/empty.
     """
+    # SilkRoute #220: external --soft-costs regions ride the same fold, so
+    # every routing-context build site prices them (inert when none loaded).
+    ghosts = add_intent_source(ghosts, config, net_id, routed_net_ids)
     plan = getattr(config, '_global_plan', None)
     if plan is None or not plan.reservations:
         return ghosts

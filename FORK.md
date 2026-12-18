@@ -188,6 +188,23 @@ the comparisons count only escapes that pass clearance. SilkRoute's default
 fixture boards fan to identical copper on both pins
 (`tests/test_3024_channel_own_ball_clearance.py`).
 
+**External soft-cost regions, `--soft-costs <json>` (SilkRoute #220).** A
+routing intent written outside KRT (SilkRoute's `route_with_intent`) can name
+corridors (cheap for their own nets: every other net pays) and soft keep-outs
+(a cost for the nets they name). `py_router/intent_costs.py` reads the file
+once per process, rasterizes each region per (grid step, layer stack), and
+`global_plan.add_plan_source` folds them into the ghost-cost dict first, so
+all three routing-context build sites price them through the same
+`merge_track_proximity_costs` pass the global plan's reservations use (keys
+`('intent', i)`). With no file the fold is the identity: a run without the
+flag lays the same copper as before (checked on a D3 board against
+5b913024: only the tracks' random uuids differ). The rows are int32, the dtype the Rust
+batch call takes. A region's boundary counts as inside, so a centreline
+cannot run along its edge. Octolinear smoothing, which otherwise ignores
+soft costs, refuses a connector that crosses a region charging its net
+(`intent_costs.segment_charged`): without that it straightened the router's
+detours straight back through the region (`tests/test_220_soft_costs.py`).
+
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
 `bench/`) stays as history. Its capabilities were either shipped upstream in
