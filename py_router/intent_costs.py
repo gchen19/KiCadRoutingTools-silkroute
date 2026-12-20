@@ -165,33 +165,32 @@ def _rows_for(config):
     return rows
 
 
-def add_intent_source(ghosts, config, net_id, routed_net_ids=()):
+def add_intent_source(ghosts, config, net_id):
     """Fold the loaded regions into a ghost dict for routing ``net_id``.
 
-    A corridor is skipped for its own nets (owner exemption) and once all its
-    owners are routed (their copper supersedes the reservation). A keep-out is
+    A corridor is skipped for its own nets only. It keeps charging every other
+    net after its owners are routed: unlike a global-plan reservation, which
+    predicts copper and is superseded by it, a declared corridor is an
+    instruction, and net order must not decide whether it holds (SilkRoute
+    #355: a net routed after the owner ran straight through). A keep-out is
     skipped for a net it does not apply to. Returns the input unchanged when
     no region is loaded; like ``add_plan_source``, an empty result is None."""
     if not _REGIONS:
         return ghosts
     rows = _rows_for(config)
-    done = set(routed_net_ids or ())
     merged = dict(ghosts) if ghosts else {}
     for i, reg in enumerate(_REGIONS):
         arr = rows.get(i)
         if arr is None or not len(arr):
             continue
-        if reg["kind"] == "corridor":
-            if net_id in reg["owners"] or (reg["owners"] and reg["owners"] <= done):
-                continue
-        elif reg["applies_to"] is not None and net_id not in reg["applies_to"]:
+        if not charges(reg, net_id):
             continue
         merged[("intent", i)] = arr
     return merged or None
 
 
 def charges(region, net_id):
-    """Whether ``region`` charges ``net_id`` at all (routing state aside)."""
+    """Whether ``region`` charges ``net_id``, whatever has been routed."""
     if region["kind"] == "corridor":
         return net_id not in region["owners"]
     return region["applies_to"] is None or net_id in region["applies_to"]
@@ -203,9 +202,7 @@ def segment_charged(net_id, layer, x1, y1, x2, y2, step_mm=0.05):
 
     For the post-route passes that move copper without A*: octolinear
     smoothing asks this so it cannot collapse a detour back through a region
-    the router went around (SilkRoute #220). A corridor charges every
-    non-owner here whatever has been routed: by smoothing time every owner
-    is, and the routing-time exemption would make every corridor inert."""
+    the router went around (SilkRoute #220)."""
     if not _REGIONS:
         return False
     L = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5

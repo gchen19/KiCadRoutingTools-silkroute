@@ -1219,7 +1219,7 @@ def add_plan_source(ghosts, config, net_id, routed_net_ids):
     """
     # SilkRoute #220: external --soft-costs regions ride the same fold, so
     # every routing-context build site prices them (inert when none loaded).
-    ghosts = add_intent_source(ghosts, config, net_id, routed_net_ids)
+    ghosts = add_intent_source(ghosts, config, net_id)
     plan = getattr(config, '_global_plan', None)
     if plan is None or not plan.reservations:
         return ghosts

@@ -200,7 +200,8 @@ all three routing-context build sites price them through the same
 flag lays the same copper as before (checked on a D3 board against
 5b913024: only the tracks' random uuids differ). The rows are int32, the dtype the Rust
 batch call takes. A region's boundary counts as inside, so a centreline
-cannot run along its edge. Octolinear smoothing, which otherwise ignores
+cannot run along its edge. A corridor keeps charging other nets after its
+owners are routed (#355), unlike a global-plan reservation. Octolinear smoothing, which otherwise ignores
 soft costs, refuses a connector that crosses a region charging its net
 (`intent_costs.segment_charged`): without that it straightened the router's
 detours straight back through the region (`tests/test_220_soft_costs.py`).

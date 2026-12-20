@@ -75,8 +75,17 @@ def test_corridor_spares_its_owners_and_charges_the_rest():
     got = intent_costs.add_intent_source(None, cfg, 2)                   # B pays
     assert list(got) == [("intent", 0)]
     assert set(got[("intent", 0)][:, 0]) == {0, 1}                       # '*' = both layers
-    # once every owner is routed the corridor is superseded by real copper
-    assert intent_costs.add_intent_source(None, cfg, 2, routed_net_ids={1}) is None
+
+
+def test_corridor_still_charges_after_its_owners_are_routed():
+    """SilkRoute #355: the corridor used to retire once its owners were routed,
+    so a net routed later went straight through it."""
+    cfg = _cfg()
+    _load([{"name": "c", "kind": "corridor", "layers": ["F.Cu"],
+            "polygon_mm": SQUARE, "cost_mm": 2.0, "owners": ["A"]}])
+    assert list(add_plan_source(None, cfg, 2, {1})) == [("intent", 0)]   # A routed, B pays
+    assert add_plan_source(None, cfg, 1, {1}) is None                    # A re-routed: free
+    intent_costs.clear()
 
 
 def test_keepout_charges_only_the_named_nets():
@@ -115,8 +124,7 @@ def test_unknown_nets_are_dropped_and_bad_kind_refused():
 
 def test_segment_charged_guards_smoothing():
     """Post-route smoothing asks segment_charged: a corridor charges its
-    non-owners whatever is routed (by smoothing time all owners are), a
-    keep-out its named nets, on its own layers only."""
+    non-owners, a keep-out its named nets, on its own layers only."""
     _load([{"name": "c", "kind": "corridor", "layers": ["F.Cu"],
             "polygon_mm": SQUARE, "cost_mm": 1.0, "owners": ["A"]},
            {"name": "k", "kind": "keepout", "layers": ["B.Cu"],
