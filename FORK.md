@@ -206,6 +206,22 @@ soft costs, refuses a connector that crosses a region charging its net
 (`intent_costs.segment_charged`): without that it straightened the router's
 detours straight back through the region (`tests/test_220_soft_costs.py`).
 
+**No track on a layer SET, one surface walk per net (SilkRein #770).** The
+vialess surface rescue of the BGA fanout (`_surface_gap_escape`) took the first
+`.Cu` entry of a ball's own layer list as the track layer. For a drilled pad
+that is the wildcard `*.Cu`, and it walked once per dropped BALL from the net's
+first pad, so a QFN with 13 ringless GND thermal vias (15 dropped GND pads) got
+15 copies of a GND track on `(layer "*.Cu")` (via the net rescue's fanout rung)
+and KiCad refused the board. The rescue now skips drilled pads (the barrel already reaches every
+layer) and balls that already carry the net's copper, walks each net once, and
+takes its layer from `net_queries.pad_track_layer`, as do the bare-pad tap in
+`net_rescue` and the via-graze bridge in `close_soft_joints`. The writer
+(`generate_segment_sexpr`, `generate_via_sexpr`, `modify_segment_layers`) raises
+`ValueError` on a wildcard layer (`kicad_writer.require_real_layer`). A thermal
+array the rescue cannot serve is reported as dropped, where it used to count as
+escaped (`tests/test_770_no_wildcard_track_layer.py`,
+`tests/test_770_route_no_wildcard_layer_e2e.py`).
+
 The older `silkroute` branch (0.18.2 + 51 fork commits: `--negotiate`,
 shove-lite, escape-scoped clearance, plane via-stitch, via-graze legalize,
 `bench/`) stays as history. Its capabilities were either shipped upstream in

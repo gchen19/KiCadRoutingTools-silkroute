@@ -872,6 +872,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
         # #666: post-route it strands moved caps' joints, measured 6->13).
         tap_results = []
         if env_knobs.BARE_PAD_ESCAPE:
+            from net_queries import pad_track_layer
             from plane_pad_tap import tap_pad_with_escalation
             from kicad_parser import Segment as _Seg, Via as _Via
             try:
@@ -905,10 +906,12 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                     for s in pcb_data.segments)
                 if not _bare:
                     continue
-                _cu = [l for l in _pad.layers if l.endswith('.Cu')]
                 try:
                     _tr = tap_pad_with_escalation(
-                        _pad, _cu[0] if _cu else None, net_id, pcb_data,
+                        _pad,
+                        pad_track_layer(_pad,
+                                        pcb_data.board_info.copper_layers),
+                        net_id, pcb_data,
                         config, max_search_radius=1.5,
                         via_size=config.via_size,
                         via_drill=config.via_drill,

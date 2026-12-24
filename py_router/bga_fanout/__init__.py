@@ -2228,8 +2228,16 @@ def _surface_gap_escape(footprint, pcb_data, tracks, vias_to_add,
     corridor line one half-pitch over, then straight along the inter-column
     (or inter-row) corridor to the array edge + exit_margin. Emits plain
     tracks; no via. Tried toward each of the four array edges, nearest
-    first."""
+    first.
+
+    One walk per NET: `failed_nets` repeats a name once per dropped ball, so
+    walking the raw list laid one identical track per ball (SilkRein #770: 15
+    copies for the 15 dropped GND pads of one QFN). A drilled pad is never walked -- its
+    barrel already reaches every layer, and its only copper entry is the
+    wildcard `*.Cu`, which is not a layer a track can be on. A ball that
+    already carries this net's copper is not walked again."""
     import math as _m
+    from net_queries import pad_track_layer
     from geometry_utils import (point_to_segment_distance as _p2s,
                                 segment_to_segment_distance as _s2s)
 
@@ -2357,11 +2365,28 @@ def _surface_gap_escape(footprint, pcb_data, tracks, vias_to_add,
         a, b = max(free, key=lambda ab: ab[1] - ab[0])
         return (a + b) / 2.0
 
-    for fnet in list(failed_nets):
-        fpads = [p for p in own_pads if p.net_name == fnet]
+    cu_layers = pcb_data.board_info.copper_layers or ['F.Cu', 'B.Cu']
+
+    def _has_copper(p):
+        """Same-net copper on this ball: the board's (an escape-priority pass
+        1 is there while pass 2 runs) or this call's write lists."""
+        return ball_has_copper(
+            p,
+            vias_to_add + [{'x': v.x, 'y': v.y, 'size': v.size,
+                            'net_id': v.net_id}
+                           for v in pcb_data.vias if v.net_id == p.net_id],
+            tracks + [{'start': (s.start_x, s.start_y),
+                       'end': (s.end_x, s.end_y),
+                       'layer': s.layer, 'net_id': s.net_id}
+                      for s in pcb_data.segments if s.net_id == p.net_id],
+            track_width)
+
+    for fnet in dict.fromkeys(failed_nets):
+        fpads = [p for p in own_pads if p.net_name == fnet
+                 and not (p.drill or 0) > 0 and not _has_copper(p)]
         done = False
         for p in fpads:
-            lay = next((l for l in (p.layers or []) if l.endswith('.Cu')), None)
+            lay = pad_track_layer(p, cu_layers)
             if lay is None:
                 continue
             bx, by = p.global_x, p.global_y

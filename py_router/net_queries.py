@@ -1525,6 +1525,23 @@ def expand_pad_layers(pad_layers: List[str], routing_layers: List[str]) -> List[
     return sorted(unique, key=lambda l: (layer_order.get(l, len(routing_layers)), l))
 
 
+def pad_track_layer(pad, copper_layers: List[str]) -> Optional[str]:
+    """One REAL copper layer a track may use to land on this pad, or None.
+
+    A pad's `layers` list is not a list of track layers: a drilled pad reads
+    `*.Cu`, and copper written on a layer of that name makes KiCad refuse the
+    whole board ("undefined layers (*.Cu)", SilkRein #770). The first layer the
+    pad NAMES wins; a pad that carries only a wildcard resolves to the first
+    board copper layer it covers.
+    """
+    named = next((l for l in (pad.layers or [])
+                  if l.endswith('.Cu') and '*' not in l and '&' not in l), None)
+    if named is not None:
+        return named
+    expanded = expand_pad_layers(list(pad.layers or []), list(copper_layers or []))
+    return expanded[0] if expanded else None
+
+
 def get_all_unrouted_net_ids(pcb_data: PCBData) -> List[int]:
     """
     Find all net IDs in the PCB that need routing.

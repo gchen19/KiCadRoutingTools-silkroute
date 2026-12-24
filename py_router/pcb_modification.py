@@ -632,6 +632,7 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
     # the via. Joints already served by a DIRECT stub (an existing segment
     # with one endpoint on the barrel and the other inside the pad -- every
     # healthy dogbone) are skipped.
+    from net_queries import pad_track_layer
     via_pad_conns = []
     # Some plane-flow callers pass a minimal namespace config with no
     # track_width (only clearance); fall back to the stock default.
@@ -658,10 +659,9 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
                 # farther apart is a route's business, not a joint's.
                 if g < -0.05 or g >= _vp_tw:
                     continue
-                vp_layers = [L for L in p.layers if L.endswith('.Cu')]
-                if not vp_layers:
+                vp_layer = pad_track_layer(p, pcb_data.board_info.copper_layers)
+                if vp_layer is None:
                     continue
-                vp_layer = vp_layers[0]
                 served = False
                 for s2 in vp_segs:
                     if s2.layer != vp_layer:

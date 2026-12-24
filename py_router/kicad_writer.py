@@ -320,6 +320,21 @@ def move_copper_graphics_to_silkscreen(content: str) -> str:
     return content
 
 
+def require_real_layer(layer: str, what: str) -> str:
+    """`layer`, or ValueError when it names a layer SET or nothing at all.
+
+    `*.Cu` and `F&B.Cu` belong in a PAD's layer list. On a track or via KiCad
+    refuses to open the board at all ("One or more items were found on
+    undefined layers (*.Cu)", SilkRein #770), so a caller that passed a pad's
+    own layer list along must fail here, by name, and not ship a file nobody
+    can open.
+    """
+    if not layer or '*' in layer or '&' in layer:
+        raise ValueError(f"cannot write {what} on layer {layer!r}: "
+                         f"not a single board layer")
+    return layer
+
+
 def generate_segment_sexpr(start: Tuple[float, float], end: Tuple[float, float],
                            width: float, layer: str, net_id: int,
                            net_name: str = None) -> str:
@@ -327,7 +342,11 @@ def generate_segment_sexpr(start: Tuple[float, float], end: Tuple[float, float],
 
     Args:
         net_name: If provided, output KiCad 10 format (net "name") instead of (net id).
+
+    Raises ValueError on a wildcard layer (see require_real_layer).
     """
+    require_real_layer(layer, f"a track of net {net_name or net_id} at "
+                              f"({start[0]:.3f}, {start[1]:.3f})")
     net_str = f'(net "{_escape_net_name(net_name)}")' if net_name is not None else f'(net {net_id})'
     return f'''	(segment
 		(start {start[0]:.6f} {start[1]:.6f})
@@ -527,6 +546,9 @@ def generate_via_sexpr(x: float, y: float, size: float, drill: float,
             gaining an explicit token it never had (#741). See
             via_protection_sexpr.
     """
+    for _l in layers:
+        require_real_layer(_l, f"a via of net {net_name or net_id} at "
+                               f"({x:.3f}, {y:.3f})")
     layers_str = '" "'.join(layers)
     free_str = "\n\t\t(free yes)" if free else ""
     net_str = f'(net "{_escape_net_name(net_name)}")' if net_name is not None else f'(net {net_id})'
@@ -1357,7 +1379,8 @@ def modify_segment_layers(content: str, segment_mods: List[Dict],
             mod = cands[-1] if cands else None
 
         if mod:
-            new_layer = mod['new_layer']
+            new_layer = require_real_layer(
+                mod['new_layer'], f"a moved track at ({start_x:.3f}, {start_y:.3f})")
             # Credit every mod the chain consumed (mod itself may be a
             # synthesized end-of-chain dict). Satisfied either way: a layer
             # that already reads correctly needs no edit.
